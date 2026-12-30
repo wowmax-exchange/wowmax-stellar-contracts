@@ -11,14 +11,10 @@
 //! untrusted callees. See docs/security/THREAT-MODEL.md.
 //!
 //! Entry points:
-//!   swap                     — Vec<Strand>: parallel splits, sequential
-//!                              hops within each strand
-//!   swap_merge               — Vec<Stage>: topologically-ordered DAG,
-//!                              one swap per graph edge (on-chain fan-in)
-//!   swap_soroswap            — single Soroswap path swap
-//!   swap_aqua                — single Aquarius swap_chained hop
-//!   swap_phoenix             — single Phoenix pool swap
-//!   swap_aqua_then_soroswap  — two-leg cross-protocol helper
+//!   swap        — Vec<Strand>: parallel splits, sequential hops within
+//!                 each strand
+//!   swap_merge  — Vec<Stage>: topologically-ordered DAG, one swap per
+//!                 graph edge (on-chain fan-in)
 //!
 //! No admin, no upgrade path, no contract storage. Replacement is by
 //! redeployment.
@@ -31,10 +27,12 @@ use soroban_sdk::{
 };
 
 /// One edge of a route: a single swap on one venue. Flat struct (all
-/// fields present); the off-chain planner fills the venue-specific
-/// fields and leaves the rest as harmless placeholders (empty Vec, zero
-/// BytesN, any valid Address) for venues that don't use them.
-///   venue: 0 = Soroswap, 1 = Aquarius, 2 = Phoenix
+/// fields present); the off-chain planner fills the fields the venue uses
+/// and leaves the rest as placeholders (empty Vec, zero BytesN, any valid
+/// Address), which the contract does not read.
+///   venue 0 = Soroswap: pool, soroswap_router, soroswap_path
+///   venue 1 = Aquarius: aqua_router, aqua_pool_tokens, aqua_pool_index
+///   venue 2 = Phoenix:  pool
 #[contracttype]
 #[derive(Clone)]
 pub struct Hop {
@@ -49,10 +47,10 @@ pub struct Hop {
     pub soroswap_path: Vec<Address>,
 }
 
-/// One parallel branch of the split. `parts` is the integer share of the
-/// total input (same model as the router's buildSorobanDistribution:
-/// strand_in = floor(amount_in * parts / total_parts), last strand takes
-/// the remainder). `hops` runs sequentially (multi-hop) within the branch.
+/// One parallel branch of the split. `parts` is the branch's weight and
+/// must be positive: strand_in = floor(amount_in * parts / total_parts),
+/// and the last strand takes the remainder. `hops` runs sequentially
+/// (multi-hop) within the branch.
 #[contracttype]
 #[derive(Clone)]
 pub struct Strand {
@@ -60,6 +58,10 @@ pub struct Strand {
     pub hops: Vec<Hop>,
 }
 
+/// One swap inside a stage: spends a share of the stage's token on one
+/// venue. Same per-venue field usage as `Hop`; the input token is the
+/// stage's. `parts` is the fill's weight within the stage and must be
+/// positive; the last fill takes the rounding remainder.
 #[contracttype]
 #[derive(Clone)]
 pub struct Fill {
@@ -74,6 +76,8 @@ pub struct Fill {
     pub soroswap_path: Vec<Address>,
 }
 
+/// One node of the `swap_merge` DAG: everything this call holds of `token`
+/// when the stage runs is split across `fills`.
 #[contracttype]
 #[derive(Clone)]
 pub struct Stage {
@@ -87,18 +91,15 @@ mod test;
 #[cfg(test)]
 mod test_integration;
 
-/// Our convention is that `deadline == 0` means "no deadline", and the
-/// contract simply skips its own check. Soroswap has no such convention:
-/// it compares the value against the ledger timestamp, so a zero reads as
-/// a 1970 deadline and the venue rejects the swap. Translate zero into the
-/// furthest representable point instead. Phoenix takes an Option and gets
-/// None for the same case.
-fn venue_deadline(deadline: u64) -> u64 {
-    if deadline == 0 {
-        u64::MAX
-    } else {
-        deadline
-    }
+#[cfg(test)]
+mod test_venues;
+
+/// The deadline in the form Soroswap expects. Its router takes a plain u64
+/// and compares it against the ledger timestamp, so "no deadline" has to be
+/// the furthest representable point. Phoenix takes an Option and receives
+/// ours unchanged.
+fn soroswap_deadline(deadline: Option<u64>) -> u64 {
+    deadline.unwrap_or(u64::MAX)
 }
 
 /// Reject non-positive input and negative minimums before any cast or
@@ -114,22 +115,34 @@ fn require_amounts(amount_in: i128, amount_out_min: i128) {
     }
 }
 
-/// Enforce the deadline on-chain instead of relying on each venue to do
-/// it (Phoenix is called with deadline = None, so without this the value
-/// was decorative on that venue). `deadline == 0` means "no deadline".
-fn require_deadline(env: &Env, deadline: u64) {
-    if deadline != 0 && env.ledger().timestamp() > deadline {
-        panic!("deadline passed");
+/// Enforce the deadline here rather than relying on the venues: Aquarius'
+/// `swap_chained` takes none. `None` is the only way to ask for no
+/// deadline. `Some(0)` is a time in the past and fails like any other.
+fn require_deadline(env: &Env, deadline: Option<u64>) {
+    if let Some(d) = deadline {
+        if env.ledger().timestamp() > d {
+            panic!("deadline passed");
+        }
     }
 }
 
-/// The end-to-end input and output token must differ: every accounting
-/// path below measures the contract's token_out balance delta, and a
-/// self-swap would fold the pulled input into that delta.
+/// Pull `amount` of `token` from the user and require that exactly that
+/// much arrived. A fee-on-transfer token credits less than it was asked to
+/// move, and the venue would then be handed the missing part out of whatever
+/// the contract already held of that token.
+fn pull_input(env: &Env, token: &Address, user: &Address, contract: &Address, amount: i128) {
+    let client = token::Client::new(env, token);
+    let before: i128 = client.balance(contract);
+    client.transfer(user, contract, &amount);
+    if client.balance(contract) - before != amount {
+        panic!("input not received in full");
+    }
+}
+
 /// A venue may pull at most the amount the contract pre-authorized, but
 /// nothing forces it to pull anything at all. If it under-consumes, the
-/// user's input silently stays in the contract. Requiring exact
-/// consumption turns that into a revert instead of a stranded balance.
+/// input silently stays in the contract. Requiring exact consumption turns
+/// that into a revert instead of a stranded balance.
 fn require_consumed(env: &Env, token: &Address, contract: &Address, before: i128, expected: i128) {
     let after: i128 = token::Client::new(env, token).balance(contract);
     if before - after != expected {
@@ -167,6 +180,9 @@ fn require_aqua_tokens(tokens: &Vec<Address>, token_in: &Address, token_out: &Ad
     }
 }
 
+/// The end-to-end input and output token must differ: both entry points
+/// measure the contract's token_out balance delta, and a self-swap would
+/// fold the pulled input into that delta.
 fn require_distinct(token_in: &Address, token_out: &Address) {
     if token_in == token_out {
         panic!("token_in equals token_out");
@@ -178,440 +194,18 @@ pub struct WowmaxAggregator;
 
 #[contractimpl]
 impl WowmaxAggregator {
-    /// One Soroswap swap along `path`. (S1 — proven on mainnet.)
-    pub fn swap_soroswap(
-        env: Env,
-        user: Address,
-        soroswap_router: Address,
-        pool: Address,
-        token_in: Address,
-        token_out: Address,
-        amount_in: i128,
-        amount_out_min: i128,
-        path: Vec<Address>,
-        deadline: u64,
-    ) -> i128 {
-        user.require_auth();
-        require_amounts(amount_in, amount_out_min);
-        require_distinct(&token_in, &token_out);
-        require_deadline(&env, deadline);
-        let contract = env.current_contract_address();
-
-        let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
-
-        token::Client::new(&env, &token_in).transfer(&user, &contract, &amount_in);
-        let src_before: i128 = token::Client::new(&env, &token_in).balance(&contract);
-
-        let transfer_args: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            pool.into_val(&env),
-            amount_in.into_val(&env),
-        ];
-        env.authorize_as_current_contract(vec![
-            &env,
-            InvokerContractAuthEntry::Contract(SubContractInvocation {
-                context: ContractContext {
-                    contract: token_in.clone(),
-                    fn_name: symbol_short!("transfer"),
-                    args: transfer_args,
-                },
-                sub_invocations: vec![&env],
-            }),
-        ]);
-
-        let args: Vec<Val> = vec![
-            &env,
-            amount_in.into_val(&env),
-            amount_out_min.into_val(&env),
-            path.into_val(&env),
-            contract.into_val(&env),
-            venue_deadline(deadline).into_val(&env),
-        ];
-        let amounts: Vec<i128> = env.invoke_contract(
-            &soroswap_router,
-            &Symbol::new(&env, "swap_exact_tokens_for_tokens"),
-            args,
-        );
-        if amounts.is_empty() {
-            panic!("empty router response");
-        }
-        require_consumed(&env, &token_in, &contract, src_before, amount_in);
-        // Trust the balance we actually hold, not the number the venue
-        // reported: an inflated return would otherwise make the forward
-        // transfer exceed the contract's balance.
-        let out_after: i128 = token::Client::new(&env, &token_out).balance(&contract);
-        let out: i128 = out_after - out_before;
-        if out <= 0 {
-            panic!("no output");
-        }
-        if out < amount_out_min {
-            panic!("amount_out_min not met");
-        }
-        token::Client::new(&env, &token_out).transfer(&contract, &user, &out);
-        out
-    }
-
-    /// One Aquarius swap through the router's `swap_chained`.
+    /// Execute a split route in one call: parallel strands, each with
+    /// sequential hops, across any mix of Soroswap, Aquarius and Phoenix.
     ///
-    /// `pool_tokens`  — the pool's ordered token vector (canonical, by
-    ///                  contract-id). For USDC/AQUA: [AQUA_SAC, USDC_SAC].
-    /// `pool_index`   — the pool hash (BytesN<32>) from get_pools.
-    /// `pool`         — the pool contract address (the router pulls
-    ///                  token_in into it; used for the auth subtree).
-    /// `token_in/out` — SAC contract ids.
+    /// strand_in = floor(amount_in * parts / total_parts); the last strand
+    /// takes the remainder, so the split sums to amount_in exactly. A
+    /// strand with parts == 0 is rejected. Within a strand, each hop
+    /// consumes what the previous hop delivered.
     ///
-    /// swap_chained(user, swaps_chain, token_in, in_amount, out_min):
-    ///   swaps_chain = [ (pool_tokens, pool_index, token_out) ]   (single hop)
-    ///
-    /// Returns the amount of token_out delivered (u128 -> i128).
-    pub fn swap_aqua(
-        env: Env,
-        user: Address,
-        aqua_router: Address,
-        pool: Address,
-        pool_tokens: Vec<Address>,
-        pool_index: BytesN<32>,
-        token_in: Address,
-        token_out: Address,
-        amount_in: i128,
-        amount_out_min: i128,
-        deadline: u64,
-    ) -> i128 {
-        user.require_auth();
-        require_amounts(amount_in, amount_out_min);
-        require_distinct(&token_in, &token_out);
-        require_deadline(&env, deadline);
-        let contract = env.current_contract_address();
-        let _ = &pool; // retained in signature for call-site compatibility; Aquarius auth targets the router, not the pool
-
-        let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
-
-        // 1) Pull input from the user.
-        token::Client::new(&env, &token_in).transfer(&user, &contract, &amount_in);
-
-        let src_before: i128 = token::Client::new(&env, &token_in).balance(&contract);
-
-        // 2) Pre-authorize the router to move our token_in. Aquarius's
-        //    swap_chained pulls token_in from the holder TO THE ROUTER
-        //    itself (confirmed by simulation: transfer [contract ->
-        //    aqua_router]), then the router fans out to its pools. So the
-        //    authorized transfer target is `aqua_router`, NOT the pool.
-        let transfer_args: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            aqua_router.into_val(&env),
-            amount_in.into_val(&env),
-        ];
-        env.authorize_as_current_contract(vec![
-            &env,
-            InvokerContractAuthEntry::Contract(SubContractInvocation {
-                context: ContractContext {
-                    contract: token_in.clone(),
-                    fn_name: symbol_short!("transfer"),
-                    args: transfer_args,
-                },
-                sub_invocations: vec![&env],
-            }),
-        ]);
-
-        // 3) Build swaps_chain = Vec<(Vec<Address>, BytesN<32>, Address)>
-        //    with a single hop, as an ScVal vector of 3-tuples (scvVec).
-        let hop: Vec<Val> = vec![
-            &env,
-            pool_tokens.into_val(&env),
-            pool_index.into_val(&env),
-            token_out.into_val(&env),
-        ];
-        let swaps_chain: Vec<Val> = vec![&env, hop.into_val(&env)];
-
-        let amount_in_u128: u128 = amount_in as u128;
-        let out_min_u128: u128 = amount_out_min as u128;
-
-        let args: Vec<Val> = vec![
-            &env,
-            // swap_chained pulls token_in FROM and delivers token_out TO
-            // this first arg. The contract holds the funds, so it is the
-            // contract — NOT the end user (who no longer holds token_in).
-            contract.into_val(&env),
-            swaps_chain.into_val(&env),
-            token_in.into_val(&env),
-            amount_in_u128.into_val(&env),
-            out_min_u128.into_val(&env),
-        ];
-        let _reported: u128 = env.invoke_contract(
-            &aqua_router,
-            &Symbol::new(&env, "swap_chained"),
-            args,
-        );
-        require_consumed(&env, &token_in, &contract, src_before, amount_in);
-        // Balance delta, not the reported figure (see swap_soroswap).
-        let out_after: i128 = token::Client::new(&env, &token_out).balance(&contract);
-        let out: i128 = out_after - out_before;
-        if out <= 0 {
-            panic!("no output");
-        }
-
-        // 4) Slippage guard.
-        if out < amount_out_min {
-            panic!("amount_out_min not met");
-        }
-
-        // 5) Forward proceeds to the user.
-        token::Client::new(&env, &token_out).transfer(&contract, &user, &out);
-        out
-    }
-
-    /// One Phoenix swap. Phoenix trades through the POOL contract directly
-    /// (no router), unlike Soroswap/Aquarius.
-    ///
-    ///   pool.swap(sender, offer_asset, offer_amount,
-    ///             max_belief_price: Option<i64>, max_spread_bps: Option<i64>)
-    ///       -> i128 (amount of the other asset received)
-    ///
-    /// `sender` is the CONTRACT (it holds the funds and receives output).
-    /// We pass None/None for price & spread limits; the final slippage
-    /// guard enforces amount_out_min end-to-end.
-    pub fn swap_phoenix(
-        env: Env,
-        user: Address,
-        pool: Address,
-        token_in: Address,
-        token_out: Address,
-        amount_in: i128,
-        amount_out_min: i128,
-        deadline: u64,
-    ) -> i128 {
-        user.require_auth();
-        require_amounts(amount_in, amount_out_min);
-        require_distinct(&token_in, &token_out);
-        require_deadline(&env, deadline);
-        let contract = env.current_contract_address();
-
-        let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
-
-        // 1) Pull input from the user.
-        token::Client::new(&env, &token_in).transfer(&user, &contract, &amount_in);
-
-        let src_before: i128 = token::Client::new(&env, &token_in).balance(&contract);
-
-        // 2) Pre-authorize the pool to move our token_in. Phoenix pools
-        //    pull the offer into the pool contract itself — confirmed on
-        //    mainnet (unlike Aquarius, where the router is the target).
-        let transfer_args: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            pool.into_val(&env),
-            amount_in.into_val(&env),
-        ];
-        env.authorize_as_current_contract(vec![
-            &env,
-            InvokerContractAuthEntry::Contract(SubContractInvocation {
-                context: ContractContext {
-                    contract: token_in.clone(),
-                    fn_name: symbol_short!("transfer"),
-                    args: transfer_args,
-                },
-                sub_invocations: vec![&env],
-            }),
-        ]);
-
-        // 3) pool.swap has 7 params (verified from on-chain spec):
-        //    swap(sender, offer_asset, offer_amount,
-        //         ask_asset_min_amount: Option<i128>,
-        //         max_spread_bps:       Option<i64>,
-        //         deadline:             Option<u64>,
-        //         max_allowed_fee_bps:  Option<i64>) -> i128
-        //    Option::Some(x) is passed as x itself; Option::None as Void.
-        //    Enforce slippage in-pool via ask_asset_min_amount = out_min.
-        let none_val: Val = ().into_val(&env);
-        let args: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            token_in.into_val(&env),
-            amount_in.into_val(&env),
-            amount_out_min.into_val(&env), // ask_asset_min_amount = Some(out_min)
-            none_val,                      // max_spread_bps = None
-            if deadline == 0 {
-                none_val
-            } else {
-                Some(deadline).into_val(&env)
-            }, // deadline
-            none_val,                      // max_allowed_fee_bps = None
-        ];
-        let _reported: i128 = env.invoke_contract(&pool, &Symbol::new(&env, "swap"), args);
-        require_consumed(&env, &token_in, &contract, src_before, amount_in);
-        // Balance delta, not the reported figure (see swap_soroswap).
-        let out_after: i128 = token::Client::new(&env, &token_out).balance(&contract);
-        let out: i128 = out_after - out_before;
-        if out <= 0 {
-            panic!("no output");
-        }
-
-        // 4) Slippage guard.
-        if out < amount_out_min {
-            panic!("amount_out_min not met");
-        }
-
-        // 5) Forward proceeds to the user.
-        token::Client::new(&env, &token_out).transfer(&contract, &user, &out);
-        out
-    }
-
-    /// CROSS-PROTOCOL chain in ONE call (S3): leg 1 Aquarius, leg 2
-    /// Soroswap.  token_in --[aqua]--> mid_token --[soroswap]--> token_out.
-    ///
-    /// The contract holds the intermediate (mid_token) and feeds its
-    /// ACTUAL balance into leg 2 — the exact mechanic the parts splitter
-    /// (S4) generalizes. Soroswap's own aggregator cannot do this: one
-    /// DexDistribution path is single-protocol.
-    ///
-    /// Auth targets are the ones proven on mainnet:
-    ///   - Aquarius pulls token_in to the ROUTER  (swap_aqua / S2)
-    ///   - Soroswap pulls mid_token to the POOL    (swap_soroswap / S1)
-    pub fn swap_aqua_then_soroswap(
-        env: Env,
-        user: Address,
-        // leg 1 (Aquarius): token_in -> mid_token
-        aqua_router: Address,
-        aqua_pool_tokens: Vec<Address>,
-        aqua_pool_index: BytesN<32>,
-        token_in: Address,
-        mid_token: Address,
-        // leg 2 (Soroswap): mid_token -> token_out
-        soroswap_router: Address,
-        soroswap_pool: Address,
-        soroswap_path: Vec<Address>,
-        token_out: Address,
-        amount_in: i128,
-        amount_out_min: i128,
-        deadline: u64,
-    ) -> i128 {
-        user.require_auth();
-        require_amounts(amount_in, amount_out_min);
-        require_distinct(&token_in, &token_out);
-        require_deadline(&env, deadline);
-        if mid_token == token_in || mid_token == token_out {
-            panic!("mid_token must differ from token_in and token_out");
-        }
-        let contract = env.current_contract_address();
-
-        let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
-        // Measure the intermediate token the SAME way: only what leg 1
-        // produces may fund leg 2. Reading the absolute balance would
-        // sweep any pre-existing mid_token dust held by the contract.
-        let mid_before: i128 = token::Client::new(&env, &mid_token).balance(&contract);
-
-        // Pull leg-1 input from the user.
-        token::Client::new(&env, &token_in).transfer(&user, &contract, &amount_in);
-        let src_before: i128 = token::Client::new(&env, &token_in).balance(&contract);
-
-        // ---- LEG 1: Aquarius swap_chained (token_in -> mid_token) ----
-        let l1_transfer: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            aqua_router.into_val(&env),
-            amount_in.into_val(&env),
-        ];
-        env.authorize_as_current_contract(vec![
-            &env,
-            InvokerContractAuthEntry::Contract(SubContractInvocation {
-                context: ContractContext {
-                    contract: token_in.clone(),
-                    fn_name: symbol_short!("transfer"),
-                    args: l1_transfer,
-                },
-                sub_invocations: vec![&env],
-            }),
-        ]);
-        let hop: Vec<Val> = vec![
-            &env,
-            aqua_pool_tokens.into_val(&env),
-            aqua_pool_index.into_val(&env),
-            mid_token.into_val(&env),
-        ];
-        let swaps_chain: Vec<Val> = vec![&env, hop.into_val(&env)];
-        let l1_args: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            swaps_chain.into_val(&env),
-            token_in.into_val(&env),
-            (amount_in as u128).into_val(&env),
-            0u128.into_val(&env),
-        ];
-        let _mid_out: u128 = env.invoke_contract(
-            &aqua_router,
-            &Symbol::new(&env, "swap_chained"),
-            l1_args,
-        );
-
-        require_consumed(&env, &token_in, &contract, src_before, amount_in);
-        // Leg-1 delta = leg-2 input.
-        let mid_after: i128 = token::Client::new(&env, &mid_token).balance(&contract);
-        let mid_amt: i128 = mid_after - mid_before;
-        if mid_amt <= 0 {
-            panic!("leg 1 produced no output");
-        }
-
-        // ---- LEG 2: Soroswap swap_exact_tokens_for_tokens (mid -> out) ----
-        let l2_transfer: Vec<Val> = vec![
-            &env,
-            contract.into_val(&env),
-            soroswap_pool.into_val(&env),
-            mid_amt.into_val(&env),
-        ];
-        env.authorize_as_current_contract(vec![
-            &env,
-            InvokerContractAuthEntry::Contract(SubContractInvocation {
-                context: ContractContext {
-                    contract: mid_token.clone(),
-                    fn_name: symbol_short!("transfer"),
-                    args: l2_transfer,
-                },
-                sub_invocations: vec![&env],
-            }),
-        ]);
-        let l2_args: Vec<Val> = vec![
-            &env,
-            mid_amt.into_val(&env),
-            0i128.into_val(&env),
-            soroswap_path.into_val(&env),
-            contract.into_val(&env),
-            venue_deadline(deadline).into_val(&env),
-        ];
-        let amounts: Vec<i128> = env.invoke_contract(
-            &soroswap_router,
-            &Symbol::new(&env, "swap_exact_tokens_for_tokens"),
-            l2_args,
-        );
-        if amounts.is_empty() {
-            panic!("empty router response");
-        }
-        require_consumed(&env, &mid_token, &contract, mid_after, mid_amt);
-        let out_after: i128 = token::Client::new(&env, &token_out).balance(&contract);
-        let out: i128 = out_after - out_before;
-        if out <= 0 {
-            panic!("no output");
-        }
-
-        // Final slippage guard on the end-to-end output.
-        if out < amount_out_min {
-            panic!("amount_out_min not met");
-        }
-
-        // Forward proceeds to the user.
-        token::Client::new(&env, &token_out).transfer(&contract, &user, &out);
-        out
-    }
-
-    /// S4 — SPLITTER. Execute a full VFalgo plan in ONE call: parallel
-    /// strands (split), each with sequential hops (multi-hop), across any
-    /// mix of Soroswap / Aquarius / Phoenix. Slippage is enforced on the
-    /// SUM of all strand outputs (atomic across the whole plan).
-    ///
-    ///   strand_in = floor(amount_in * parts / total_parts); the last
-    ///   strand takes the remainder so the split sums to amount_in exactly.
-    ///   Within a strand, each hop consumes the previous hop's output.
+    /// `deadline` is a ledger timestamp in seconds; None means no deadline.
+    /// `amount_out_min` applies to the summed output of all strands. The
+    /// user is paid the token_out the contract gained during the call, and
+    /// that amount is returned.
     pub fn swap(
         env: Env,
         user: Address,
@@ -619,7 +213,7 @@ impl WowmaxAggregator {
         token_out: Address,
         amount_in: i128,
         amount_out_min: i128,
-        deadline: u64,
+        deadline: Option<u64>,
         plan: Vec<Strand>,
     ) -> i128 {
         user.require_auth();
@@ -636,17 +230,20 @@ impl WowmaxAggregator {
         let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
 
         // Pull the whole input once.
-        token::Client::new(&env, &token_in).transfer(&user, &contract, &amount_in);
+        pull_input(&env, &token_in, &user, &contract, amount_in);
 
-        // Sum parts.
+        // Sum parts. A zero weight asks for no share, so it is a malformed
+        // plan; as the last strand it would still be handed the rounding
+        // remainder.
         let mut total_parts: i128 = 0;
         let mut i = 0u32;
         while i < n {
-            total_parts += plan.get(i).unwrap().parts as i128;
+            let parts = plan.get(i).unwrap().parts;
+            if parts == 0 {
+                panic!("strand parts must be positive");
+            }
+            total_parts += parts as i128;
             i += 1;
-        }
-        if total_parts <= 0 {
-            panic!("total parts zero");
         }
 
         // Execute strands.
@@ -741,10 +338,19 @@ impl WowmaxAggregator {
         total_out
     }
 
-    /// S5 merge executor: run a topologically-ordered DAG of stages. Each stage
-    /// splits the contract's CURRENT balance of its source token across its
-    /// fills (one pool swap per fill). A token consumed by several branches is
-    /// split ONCE on the pooled total -> fan-in/merge, one swap per graph edge.
+    /// Execute a route given as a topologically-ordered DAG of stages, across
+    /// any mix of Soroswap, Aquarius and Phoenix. Each stage takes all of its
+    /// token that this call has pulled or produced so far and not yet spent,
+    /// and splits it across its fills, one venue swap per fill. Branches that
+    /// meet in the same token are therefore pooled and swapped once.
+    /// Balances the contract held before the call are never spent.
+    ///
+    /// fill_in = floor(stage_amount * parts / total_parts); the last fill
+    /// takes the remainder. A fill with parts == 0 is rejected.
+    ///
+    /// Every token other than token_out must end the call fully consumed.
+    /// `deadline`, `amount_out_min`, the payout and the return value work as
+    /// in `swap`.
     pub fn swap_merge(
         env: Env,
         user: Address,
@@ -752,7 +358,7 @@ impl WowmaxAggregator {
         token_out: Address,
         amount_in: i128,
         amount_out_min: i128,
-        deadline: u64,
+        deadline: Option<u64>,
         stages: Vec<Stage>,
     ) -> i128 {
         user.require_auth();
@@ -770,7 +376,7 @@ impl WowmaxAggregator {
         let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
 
         // Pull the whole input once.
-        token::Client::new(&env, &token_in).transfer(&user, &contract, &amount_in);
+        pull_input(&env, &token_in, &user, &contract, amount_in);
 
         // Current-call provenance. Only tokens this call pulled in or
         // produced may be spent; the contract's pre-existing balances are
@@ -799,11 +405,13 @@ impl WowmaxAggregator {
             let mut total_parts: i128 = 0;
             let mut fi = 0u32;
             while fi < fcount {
-                total_parts += fills.get(fi).unwrap().parts as i128;
+                // Same rule as in `swap`: no zero-weight branches.
+                let parts = fills.get(fi).unwrap().parts;
+                if parts == 0 {
+                    panic!("fill parts must be positive");
+                }
+                total_parts += parts as i128;
                 fi += 1;
-            }
-            if total_parts <= 0 {
-                panic!("stage parts zero");
             }
 
             let mut allocated: i128 = 0;
@@ -820,10 +428,9 @@ impl WowmaxAggregator {
                 if fill.token_out == stage_token {
                     panic!("degenerate fill");
                 }
-                // A fill that receives nothing is a malformed plan (a
-                // zero-weight branch, or a split too fine for the pooled
-                // amount), not a no-op to skip silently. `swap` already
-                // rejects the equivalent hop; do the same here.
+                // A fill that receives nothing is a malformed plan (a split
+                // too fine for the pooled amount), not a no-op to skip
+                // silently. `swap` rejects the equivalent hop too.
                 if fill_in <= 0 {
                     panic!("fill amount must be positive");
                 }
@@ -911,9 +518,12 @@ impl WowmaxAggregator {
 }
 
 // ----- internal per-venue edge executors (no user pull / no forward) -----
-// Each authorizes the venue's token pull (target proven on mainnet:
-// Soroswap -> pool, Aquarius -> router, Phoenix -> pool), invokes the
-// swap, and returns the output amount actually delivered to the contract.
+// Each authorizes the venue's pull of exactly `amount_in` of `token_in`
+// (recipient: Soroswap -> pool, Aquarius -> its router, Phoenix -> pool) and
+// invokes the swap. They return nothing and ignore the figure the venue
+// reports: the caller measures what was consumed and delivered from the
+// contract's own balances. No per-hop minimum is passed to any venue, since
+// amount_out_min is enforced once on the total.
 
 fn exec_soroswap_edge(
     env: &Env,
@@ -924,7 +534,7 @@ fn exec_soroswap_edge(
     token_out: &Address,
     amount_in: i128,
     path: &Vec<Address>,
-    deadline: u64,
+    deadline: Option<u64>,
 ) {
     if amount_in <= 0 {
         panic!("hop amount must be positive");
@@ -953,7 +563,7 @@ fn exec_soroswap_edge(
         0i128.into_val(env),
         path.into_val(env),
         contract.into_val(env),
-        venue_deadline(deadline).into_val(env),
+        soroswap_deadline(deadline).into_val(env),
     ];
     let amounts: Vec<i128> =
         env.invoke_contract(router, &Symbol::new(env, "swap_exact_tokens_for_tokens"), args);
@@ -1018,7 +628,7 @@ fn exec_phoenix_edge(
     pool: &Address,
     token_in: &Address,
     amount_in: i128,
-    deadline: u64,
+    deadline: Option<u64>,
 ) {
     if amount_in <= 0 {
         panic!("hop amount must be positive");
@@ -1040,25 +650,24 @@ fn exec_phoenix_edge(
             sub_invocations: vec![env],
         }),
     ]);
-    // Phoenix swap has 7 params. The per-hop minimum and spread stay None
-    // because the plan-level guard enforces the minimum on the summed
-    // output, but the deadline is passed through: the contract already
-    // checked it, and the venue should not outlive that check either.
+    // pool.swap(sender, offer_asset, offer_amount,
+    //           ask_asset_min_amount: Option<i128>,
+    //           max_spread_bps:       Option<i64>,
+    //           deadline:             Option<u64>,
+    //           max_allowed_fee_bps:  Option<i64>) -> i128
+    // An empty max_spread_bps does not lift the spread limit: the pool then
+    // applies the cap from its own configuration, and a swap that moves the
+    // price further than that reverts inside the pool.
     let none_val: Val = ().into_val(env);
-    let deadline_val: Val = if deadline == 0 {
-        none_val
-    } else {
-        Some(deadline).into_val(env)
-    };
     let args: Vec<Val> = vec![
         env,
         contract.into_val(env),
         token_in.into_val(env),
         amount_in.into_val(env),
-        none_val,     // ask_asset_min_amount
-        none_val,     // max_spread_bps
-        deadline_val, // deadline
-        none_val,     // max_allowed_fee_bps
+        none_val,               // ask_asset_min_amount
+        none_val,               // max_spread_bps
+        deadline.into_val(env), // deadline
+        none_val,               // max_allowed_fee_bps
     ];
     let _reported: i128 = env.invoke_contract(pool, &Symbol::new(env, "swap"), args);
 }

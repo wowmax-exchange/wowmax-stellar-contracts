@@ -3,9 +3,10 @@
 //!
 //! These tests exercise the plan executor itself — the splitter, the hop
 //! chain, token continuity and the balance-delta accounting — against a
-//! mock venue that speaks the Soroswap router interface. Auth is mocked
-//! (`mock_all_auths`), so what is under test is the executor's arithmetic
-//! and its guards, not the auth subtree (that is proven on mainnet).
+//! mock venue that speaks the Soroswap router interface. Most of them mock
+//! auth entirely, so what is under test is the executor's arithmetic and its
+//! guards. The auth subtree is covered by the last section of this file and
+//! by the real-venue suites, `test_integration.rs` and `test_venues.rs`.
 //!
 //! The mock deliberately supports lying: `report_bonus` makes it report a
 //! larger output than it actually delivers, which is how `inflated_report_
@@ -15,7 +16,8 @@ extern crate std;
 
 use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, token, vec, Address, BytesN, Env, Vec,
+    contract, contractimpl, symbol_short, token, vec, Address, BytesN, Env, Error, IntoVal, Val,
+    Vec,
 };
 
 use crate::{Fill, Hop, Stage, Strand, WowmaxAggregator, WowmaxAggregatorClient};
@@ -126,8 +128,8 @@ fn setup(num: i128, den: i128, report_bonus: i128) -> Fixture {
     let env = Env::default();
     // The mock venue mints token_out to the aggregator deep inside the
     // call stack (SAC admin auth), which plain `mock_all_auths` rejects
-    // as "not tied to the root invocation". The auth subtree itself is
-    // proven on mainnet; here we test the executor's arithmetic.
+    // as "not tied to the root invocation". The auth subtree has its own
+    // tests; here we test the executor's arithmetic.
     env.mock_all_auths_allowing_non_root_auth();
     env.ledger().set_timestamp(1_000_000);
 
@@ -185,7 +187,7 @@ fn single_strand_happy_path() {
     ];
 
     let out = f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1_900i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1_900i128, &Some(2_000_000u64), &plan,
     );
 
     assert_eq!(out, 2_000);
@@ -204,7 +206,7 @@ fn split_respects_parts_and_remainder() {
 
     // 1001 split 3:1 -> floor(1001*3/4) = 750, remainder 251.
     let out = f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_001i128, &1_001i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_001i128, &1_001i128, &Some(2_000_000u64), &plan,
     );
 
     assert_eq!(out, 1_001, "the split must sum to amount_in exactly");
@@ -221,7 +223,7 @@ fn inflated_report_is_ignored() {
     ];
 
     let out = f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1_000i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1_000i128, &Some(2_000_000u64), &plan,
     );
 
     assert_eq!(out, 1_000, "output must come from the balance delta");
@@ -237,7 +239,7 @@ fn slippage_guard_reverts() {
         strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1_001i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1_001i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -249,7 +251,7 @@ fn plan_must_start_at_token_in() {
     let bad = hop(&f.env, &f.venue, &f.pool, &f.token_b, &f.token_a);
     let plan = vec![&f.env, strand(1, vec![&f.env, bad])];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -261,7 +263,7 @@ fn plan_must_end_at_token_out() {
     let bad = hop(&f.env, &f.venue, &f.pool, &f.token_a, &token_c);
     let plan = vec![&f.env, strand(1, vec![&f.env, bad])];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -271,7 +273,7 @@ fn empty_plan_reverts() {
     let f = setup(1, 1, 0);
     let plan: Vec<Strand> = vec![&f.env];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -284,7 +286,7 @@ fn non_positive_amount_reverts() {
         strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &0i128, &0i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &0i128, &0i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -297,7 +299,7 @@ fn self_swap_reverts() {
         strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_a)]),
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_a, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_a, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -311,17 +313,26 @@ fn expired_deadline_reverts() {
     ];
     // ledger timestamp is 1_000_000 in the fixture
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &999_999u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(999_999u64), &plan,
     );
 }
 
-/// Not a pass/fail test — it prints the CPU/memory budget consumed by a
-/// deliberately heavy plan (4 strands x 2 hops = 8 venue calls) so the
-/// cost of balance-delta accounting can be compared against the Soroban
-/// per-transaction ceiling. Run with `cargo test -- --nocapture`.
+/// Prints the CPU/memory budget consumed by a deliberately heavy plan
+/// (4 strands x 2 hops = 8 venue calls), so the cost of balance-delta
+/// accounting can be followed over time, and checks it against the limits
+/// the SDK applies to a test by default. Run with
+/// `cargo test -- --nocapture`.
+///
+/// The limits are lifted for the call and asserted afterwards because the
+/// test host charges its own bookkeeping (the recorded authorizations of a
+/// relaxed-auth run) to a separate budget with the same ceiling, and this
+/// plan fills that one long before its own.
 #[test]
 fn budget_heavy_plan() {
+    const CPU_LIMIT: u64 = 100_000_000;
+    const MEM_LIMIT: u64 = 40 * 1024 * 1024;
     let f = setup(1, 1, 0);
+    f.env.cost_estimate().budget().reset_limits(10 * CPU_LIMIT, 10 * MEM_LIMIT);
     let token_c = env_token(&f.env);
     let chain = vec![
         &f.env,
@@ -337,7 +348,7 @@ fn budget_heavy_plan() {
     ];
 
     let out = f.client.swap(
-        &f.user, &f.token_a, &token_c, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &token_c, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
     assert_eq!(out, 1_000);
 
@@ -345,6 +356,8 @@ fn budget_heavy_plan() {
     std::println!("=== heavy plan: 4 strands x 2 hops (8 venue calls) ===");
     std::println!("CPU instructions: {}", budget.cpu_instruction_cost());
     std::println!("memory bytes:     {}", budget.memory_bytes_cost());
+    assert!(budget.cpu_instruction_cost() < CPU_LIMIT);
+    assert!(budget.memory_bytes_cost() < MEM_LIMIT);
 }
 
 // ---------------------- merge / provenance / hostile ----------------------
@@ -390,7 +403,7 @@ fn merge_happy_path_two_stages() {
     ];
 
     let out = f.client.swap_merge(
-        &f.user, &f.token_a, &token_c, &1_000i128, &1i128, &2_000_000u64, &stages,
+        &f.user, &f.token_a, &token_c, &1_000i128, &1i128, &Some(2_000_000u64), &stages,
     );
     assert_eq!(out, 1_000);
     assert_eq!(token::Client::new(&f.env, &token_c).balance(&f.user), 1_000);
@@ -421,7 +434,7 @@ fn merge_cannot_spend_pre_existing_balance() {
     ];
 
     f.client.swap_merge(
-        &f.user, &f.token_a, &f.token_b, &1i128, &0i128, &2_000_000u64, &stages,
+        &f.user, &f.token_a, &f.token_b, &1i128, &0i128, &Some(2_000_000u64), &stages,
     );
 }
 
@@ -442,7 +455,7 @@ fn merge_sweep_attempt_leaves_balance_untouched() {
     ];
 
     let res = f.client.try_swap_merge(
-        &f.user, &f.token_a, &f.token_b, &1i128, &0i128, &2_000_000u64, &stages,
+        &f.user, &f.token_a, &f.token_b, &1i128, &0i128, &Some(2_000_000u64), &stages,
     );
     assert!(res.is_err(), "sweeping a pre-existing balance must fail");
     assert_eq!(
@@ -477,7 +490,7 @@ fn merge_rejects_dead_end_stage() {
     ];
 
     f.client.swap_merge(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &stages,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &stages,
     );
 }
 
@@ -493,7 +506,7 @@ fn venue_that_does_not_pull_input_reverts() {
         strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -508,7 +521,7 @@ fn venue_that_pulls_partially_reverts() {
         strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -522,7 +535,7 @@ fn no_funds_retained_after_swap() {
         strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
     assert_eq!(token::Client::new(&f.env, &f.token_a).balance(&contract_addr), 0);
     assert_eq!(token::Client::new(&f.env, &f.token_b).balance(&contract_addr), 0);
@@ -560,7 +573,7 @@ fn merge_forwards_all_final_token_out_gained_this_call() {
     ];
 
     let out = f.client.swap_merge(
-        &f.user, &f.token_a, &token_c, &1_000i128, &1_000i128, &2_000_000u64, &stages,
+        &f.user, &f.token_a, &token_c, &1_000i128, &1_000i128, &Some(2_000_000u64), &stages,
     );
 
     assert_eq!(out, 1_007, "the side-delivered output belongs to the caller");
@@ -572,12 +585,10 @@ fn merge_forwards_all_final_token_out_gained_this_call() {
     );
 }
 
-/// F-8 regression: `deadline == 0` means "no deadline" to this contract,
-/// but a venue that compares the value against the ledger timestamp would
-/// read a bare zero as a 1970 deadline. It must reach the venue as an
-/// effectively unlimited value, not as zero.
+/// Soroswap takes a plain u64 and compares it against the ledger timestamp,
+/// so "no deadline" must reach it as an effectively unlimited value.
 #[test]
-fn zero_deadline_does_not_reach_the_venue_as_zero() {
+fn no_deadline_reaches_soroswap_as_unlimited() {
     let f = setup(1, 1, 0);
     let plan = vec![
         &f.env,
@@ -585,14 +596,73 @@ fn zero_deadline_does_not_reach_the_venue_as_zero() {
     ];
     // The mock records the deadline it was handed.
     let out = f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &0u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &None, &plan,
     );
     assert_eq!(out, 1_000);
-    assert_eq!(
-        MockVenueClient::new(&f.env, &f.venue).last_deadline(),
-        u64::MAX,
-        "zero must be translated for the venue, not forwarded verbatim"
+    assert_eq!(MockVenueClient::new(&f.env, &f.venue).last_deadline(), u64::MAX);
+}
+
+/// C3 (audit, Dec 2026): 0 is the oldest possible time, not "no deadline".
+#[test]
+#[should_panic(expected = "deadline passed")]
+fn zero_deadline_reverts() {
+    let f = setup(1, 1, 0);
+    let plan = vec![
+        &f.env,
+        strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
+    ];
+    f.client.swap(
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(0u64), &plan,
     );
+}
+
+#[test]
+#[should_panic(expected = "deadline passed")]
+fn merge_zero_deadline_reverts() {
+    let f = setup(1, 1, 0);
+    let stages = vec![
+        &f.env,
+        Stage {
+            token: f.token_a.clone(),
+            fills: vec![&f.env, fill(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b, 1)],
+        },
+    ];
+    f.client.swap_merge(
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(0u64), &stages,
+    );
+}
+
+/// `Option<u64>` is encoded as the bare u64 (or Void for None), so a client
+/// that sends a plain u64 deadline, as ours did before the type changed,
+/// builds exactly the same call. Both a live and an expired value are sent
+/// here as raw u64.
+#[test]
+fn plain_u64_deadline_is_still_a_valid_argument() {
+    let f = setup(1, 1, 0);
+    let plan = vec![
+        &f.env,
+        strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
+    ];
+    let args = |deadline: u64| -> Vec<Val> {
+        vec![
+            &f.env,
+            f.user.into_val(&f.env),
+            f.token_a.into_val(&f.env),
+            f.token_b.into_val(&f.env),
+            1_000i128.into_val(&f.env),
+            1i128.into_val(&f.env),
+            deadline.into_val(&f.env),
+            plan.into_val(&f.env),
+        ]
+    };
+    let swap = symbol_short!("swap");
+    let out: i128 = f.env.invoke_contract(&f.client.address, &swap, args(2_000_000));
+    assert_eq!(out, 1_000);
+    assert_eq!(MockVenueClient::new(&f.env, &f.venue).last_deadline(), 2_000_000);
+
+    let expired =
+        f.env.try_invoke_contract::<i128, Error>(&f.client.address, &swap, args(999_999));
+    assert!(expired.is_err());
 }
 
 /// Finding B: soroswap_path is untrusted. A path whose length or endpoints
@@ -606,7 +676,7 @@ fn soroswap_path_wrong_length_reverts() {
     h.soroswap_path = vec![&f.env, f.token_a.clone(), f.token_b.clone(), f.token_a.clone()];
     let plan = vec![&f.env, strand(1, vec![&f.env, h])];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -620,36 +690,162 @@ fn soroswap_path_wrong_endpoints_reverts() {
     h.soroswap_path = vec![&f.env, f.token_a.clone(), token_c];
     let plan = vec![&f.env, strand(1, vec![&f.env, h])];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
-/// Finding S-2: a zero-weight fill in a merge stage is a malformed plan and
-/// must revert rather than being silently skipped.
+// C4 (audit, Dec 2026): a zero weight is rejected wherever it appears. The
+// last branch is the case that used to slip through: it is handed the rounding
+// remainder, so 1001 split [3, 1, 0] sent it 1 unit.
+
+fn swap_with_weights(weights: &[u32]) {
+    let f = setup(1, 1, 0);
+    let h = hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b);
+    let mut plan: Vec<Strand> = vec![&f.env];
+    for w in weights {
+        plan.push_back(strand(*w, vec![&f.env, h.clone()]));
+    }
+    f.client.swap(
+        &f.user, &f.token_a, &f.token_b, &1_001i128, &1i128, &Some(2_000_000u64), &plan,
+    );
+}
+
+fn merge_with_weights(weights: &[u32]) {
+    let f = setup(1, 1, 0);
+    let mut fills: Vec<Fill> = vec![&f.env];
+    for w in weights {
+        fills.push_back(fill(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b, *w));
+    }
+    let stages = vec![&f.env, Stage { token: f.token_a.clone(), fills }];
+    f.client.swap_merge(
+        &f.user, &f.token_a, &f.token_b, &1_001i128, &1i128, &Some(2_000_000u64), &stages,
+    );
+}
+
+#[test]
+#[should_panic(expected = "strand parts must be positive")]
+fn zero_weight_last_strand_reverts() {
+    swap_with_weights(&[3, 1, 0]);
+}
+
+#[test]
+#[should_panic(expected = "strand parts must be positive")]
+fn zero_weight_first_strand_reverts() {
+    swap_with_weights(&[0, 1]);
+}
+
+#[test]
+#[should_panic(expected = "strand parts must be positive")]
+fn zero_weight_only_strand_reverts() {
+    swap_with_weights(&[0]);
+}
+
+#[test]
+#[should_panic(expected = "fill parts must be positive")]
+fn merge_zero_weight_last_fill_reverts() {
+    merge_with_weights(&[3, 1, 0]);
+}
+
+#[test]
+#[should_panic(expected = "fill parts must be positive")]
+fn merge_zero_weight_first_fill_reverts() {
+    merge_with_weights(&[0, 1]);
+}
+
+#[test]
+#[should_panic(expected = "fill parts must be positive")]
+fn merge_zero_weight_only_fill_reverts() {
+    merge_with_weights(&[0]);
+}
+
+/// A positive weight whose share rounds down to nothing is still caught by
+/// the amount check.
 #[test]
 #[should_panic(expected = "fill amount must be positive")]
-fn merge_zero_weight_fill_reverts() {
+fn merge_fill_that_rounds_to_zero_reverts() {
+    merge_with_weights(&[1, 1_000_000]);
+}
+
+// ------------------------- fee-on-transfer input -------------------------
+
+/// A token that keeps 1% of every transfer, on the receiver's side: the
+/// sender is debited in full, the recipient is credited less.
+#[contract]
+pub struct FeeToken;
+
+#[contractimpl]
+impl FeeToken {
+    pub fn mint(env: Env, to: Address, amount: i128) {
+        let have = Self::balance(env.clone(), to.clone());
+        env.storage().persistent().set(&to, &(have + amount));
+    }
+
+    pub fn balance(env: Env, id: Address) -> i128 {
+        env.storage().persistent().get(&id).unwrap_or(0)
+    }
+
+    pub fn transfer(env: Env, from: Address, to: Address, amount: i128) {
+        from.require_auth();
+        let have = Self::balance(env.clone(), from.clone());
+        assert!(have >= amount, "insufficient balance");
+        env.storage().persistent().set(&from, &(have - amount));
+        Self::mint(env, to, amount - amount / 100);
+    }
+}
+
+/// C2 (audit, Dec 2026), with the auditor's numbers: a 1% cut, 50 units left
+/// in the router, a swap of 5000. The router is credited 4950 and used to
+/// hand the venue 5000, spending the 50.
+fn fee_token_setup() -> (Fixture, FeeTokenClient<'static>) {
     let f = setup(1, 1, 0);
-    let token_c = env_token(&f.env);
+    let fee = FeeTokenClient::new(&f.env, &f.env.register(FeeToken, ()));
+    fee.mint(&f.user, &10_000);
+    fee.mint(&f.client.address, &50);
+    (f, fee)
+}
+
+#[test]
+#[should_panic(expected = "input not received in full")]
+fn fee_on_transfer_input_reverts() {
+    let (f, fee) = fee_token_setup();
+    let plan = vec![
+        &f.env,
+        strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &fee.address, &f.token_b)]),
+    ];
+    f.client.swap(
+        &f.user, &fee.address, &f.token_b, &5_000i128, &1i128, &Some(2_000_000u64), &plan,
+    );
+}
+
+#[test]
+#[should_panic(expected = "input not received in full")]
+fn merge_fee_on_transfer_input_reverts() {
+    let (f, fee) = fee_token_setup();
     let stages = vec![
         &f.env,
         Stage {
-            token: f.token_a.clone(),
-            fills: vec![
-                &f.env,
-                fill(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b, 1),
-                // zero-weight non-final fill: gets fill_in == 0
-                fill(&f.env, &f.venue, &f.pool, &f.token_a, &token_c, 0),
-            ],
-        },
-        Stage {
-            token: f.token_b.clone(),
-            fills: vec![&f.env, fill(&f.env, &f.venue, &f.pool, &f.token_b, &token_c, 1)],
+            token: fee.address.clone(),
+            fills: vec![&f.env, fill(&f.env, &f.venue, &f.pool, &fee.address, &f.token_b, 1)],
         },
     ];
     f.client.swap_merge(
-        &f.user, &f.token_a, &token_c, &1_000i128, &1i128, &2_000_000u64, &stages,
+        &f.user, &fee.address, &f.token_b, &5_000i128, &1i128, &Some(2_000_000u64), &stages,
     );
+}
+
+#[test]
+fn fee_on_transfer_attempt_leaves_leftovers_untouched() {
+    let (f, fee) = fee_token_setup();
+    let plan = vec![
+        &f.env,
+        strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &fee.address, &f.token_b)]),
+    ];
+    let res = f.client.try_swap(
+        &f.user, &fee.address, &f.token_b, &5_000i128, &1i128, &Some(2_000_000u64), &plan,
+    );
+    assert!(res.is_err());
+    assert_eq!(fee.balance(&f.client.address), 50);
+    assert_eq!(fee.balance(&f.user), 10_000);
 }
 
 fn env_token(env: &Env) -> Address {
@@ -794,7 +990,7 @@ fn auth_honest_swap_succeeds() {
         Strand { parts: 1, hops: vec![&f.env, auth_hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)] },
     ];
     let out = f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
     assert_eq!(out, 2_000);
 }
@@ -811,7 +1007,7 @@ fn auth_pull_to_rogue_recipient_reverts() {
         Strand { parts: 1, hops: vec![&f.env, auth_hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)] },
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -826,7 +1022,7 @@ fn auth_pull_more_than_authorized_reverts() {
         Strand { parts: 1, hops: vec![&f.env, auth_hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)] },
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }
 
@@ -842,6 +1038,6 @@ fn auth_replay_transfer_reverts() {
         Strand { parts: 1, hops: vec![&f.env, auth_hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)] },
     ];
     f.client.swap(
-        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &2_000_000u64, &plan,
+        &f.user, &f.token_a, &f.token_b, &1_000i128, &1i128, &Some(2_000_000u64), &plan,
     );
 }

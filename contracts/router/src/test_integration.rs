@@ -10,7 +10,8 @@
 //! This file proves the complementary half: that the executor drives a
 //! genuine AMM correctly — real Soroswap factory, real pair contracts, real
 //! router, real reserves — across a single hop, a two-hop chain, a split, the
-//! slippage guard, and a merge DAG.
+//! slippage guard, and a merge DAG. Aquarius, Phoenix and routes that mix the
+//! three venues are in `test_venues.rs`.
 
 extern crate std;
 
@@ -68,14 +69,14 @@ struct Fixture<'a> {
     t: SoroswapTest<'a>,
     client: WowmaxAggregatorClient<'a>,
     executor: Address,
-    deadline: u64,
+    deadline: Option<u64>,
 }
 
 fn setup<'a>() -> Fixture<'a> {
     let t = SoroswapTest::soroswap_setup();
     let executor = t.env.register(WowmaxAggregator, ());
     let client = WowmaxAggregatorClient::new(&t.env, &executor);
-    let deadline = t.ledger_timestamp + 900;
+    let deadline = Some(t.ledger_timestamp + 900);
     Fixture {
         t,
         client,
