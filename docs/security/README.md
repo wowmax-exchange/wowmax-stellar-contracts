@@ -15,6 +15,10 @@ Each row of the readiness checklist maps to the artifact that satisfies it.
 | **Category** | Financial protocol: routes user funds through third-party AMMs within a single atomic invocation |
 | **Funding** | Stellar Community Fund Build Award #43 |
 
+> The sources have since moved on: the December 2026 audit fixes leave two
+> entry points, `swap` and `swap_merge`, and are not deployed yet. See
+> [AUDIT-2026-12-FIXES.md](AUDIT-2026-12-FIXES.md).
+
 Out of scope, with reasoning, in [DATAFLOW.md](DATAFLOW.md): the adapters
 (not wired into the executor, not deployed), the deployer helper (not on
 mainnet), the off-chain pathfinder (proprietary, and by design not a security

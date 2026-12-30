@@ -138,27 +138,37 @@ Build and deploy:
 
 ```bash
 cd contracts
-stellar contract build
+make build        # needs Stellar CLI 26.0.0; Rust 1.95.0 comes from rust-toolchain.toml
 stellar contract deploy \
   --wasm target/wasm32v1-none/release/wowmax_stellar_router.wasm \
   --source <your-key> --network mainnet
 ```
 
-Invoke a single Phoenix swap (XLM→USDC) as an example:
+Invoke a single Phoenix swap (XLM→USDC) as an example. The June transactions
+above used single-venue functions that later sources no longer have; the same
+swap is now a one-hop plan (`venue` 2). Leaving out `--deadline` means none.
 
 ```bash
 stellar contract invoke --id <DEPLOYED_C> \
   --source <your-key> --network mainnet --inclusion-fee 10000000 \
-  -- swap_phoenix \
+  -- swap \
   --user <your-key-public> \
-  --pool CBHCRSVX3ZZ7EGTSYMKPEFGZNWRVCSESQR3UABET4MIW52N4EVU6BIZX \
   --token_in CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA \
   --token_out CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75 \
-  --amount_in 20000000 --amount_out_min 1
+  --amount_in 20000000 --amount_out_min 1 \
+  --plan '[{"parts": 1, "hops": [{"venue": 2,
+    "pool": "CBHCRSVX3ZZ7EGTSYMKPEFGZNWRVCSESQR3UABET4MIW52N4EVU6BIZX",
+    "token_in": "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA",
+    "token_out": "CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75",
+    "aqua_router": "CBHCRSVX3ZZ7EGTSYMKPEFGZNWRVCSESQR3UABET4MIW52N4EVU6BIZX",
+    "aqua_pool_tokens": [],
+    "aqua_pool_index": "0000000000000000000000000000000000000000000000000000000000000000",
+    "soroswap_router": "CBHCRSVX3ZZ7EGTSYMKPEFGZNWRVCSESQR3UABET4MIW52N4EVU6BIZX",
+    "soroswap_path": []}]}]'
 ```
 
-The `swap` entry point takes a `--plan` argument (a JSON array of strands);
-see [`evidence/mainnet-tx.md`](./evidence/mainnet-tx.md) for the exact
+`--plan` is a JSON array of strands, and fields the venue does not use carry
+placeholders; see [`evidence/mainnet-tx.md`](./evidence/mainnet-tx.md) for the exact
 split-plan used in the validation above.
 
 ## 7. Reference addresses (mainnet)

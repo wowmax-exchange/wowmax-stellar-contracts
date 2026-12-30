@@ -9,6 +9,10 @@ Execution record for the Soroban Security Audit Bank readiness review (checklist
 * **Wasm target:** `wasm32v1-none`
 * **Third-party wasm fixtures in tree:** 19 (inventory: [THIRD-PARTY-WASM.md](THIRD-PARTY-WASM.md))
 
+> This is the record for the audited contract. The executor suite has grown
+> since; what was added, and why, is in
+> [AUDIT-2026-12-FIXES.md](AUDIT-2026-12-FIXES.md).
+
 ## Result
 
 **127 passed · 0 failed · 0 ignored**
@@ -44,8 +48,7 @@ The suite for the in-scope contract is organised around the threats in [THREAT-M
 
 ```bash
 cd contracts
-stellar contract build
-cargo test --workspace 2>&1 | tee /tmp/ctest.log
+make test 2>&1 | tee /tmp/ctest.log
 ```
 
-Continuous verification: [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs the same two commands on every push and pull request.
+Continuous verification: [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) runs the same build and suites on every push and pull request.

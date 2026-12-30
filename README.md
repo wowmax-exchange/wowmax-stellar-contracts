@@ -61,12 +61,19 @@ exposes:
 
 | Function | Purpose |
 |---|---|
-| `swap(user, token_in, token_out, amount_in, amount_out_min, deadline, plan)` | **Main entry.** Executes a `Vec<Strand>` plan: parallel splits, each with sequential hops, across any mix of the three venues. Slippage enforced on the summed output. |
-| `swap_soroswap(...)` | Single Soroswap swap along a path. |
-| `swap_aqua(...)` | Single Aquarius `swap_chained` hop on a named pool. |
-| `swap_phoenix(...)` | Single Phoenix pool swap. |
-| `swap_aqua_then_soroswap(...)` | Cross-protocol two-leg helper (Aquarius → Soroswap). |
-| `swap_merge(...)` | Pooled-merge execution: runs the route as topologically-ordered stages, splitting each token's pooled balance once across its pools (on-chain fan-in). One swap per graph edge keeps heavy multi-branch routes within the Soroban instruction budget. |
+| `swap(user, token_in, token_out, amount_in, amount_out_min, deadline, plan)` | Executes a `Vec<Strand>` plan: parallel splits, each with sequential hops, across any mix of the three venues. Slippage enforced on the summed output. |
+| `swap_merge(user, token_in, token_out, amount_in, amount_out_min, deadline, stages)` | Pooled-merge execution: runs the route as topologically-ordered stages, splitting what the call holds of each token once across its pools (on-chain fan-in). One swap per graph edge keeps heavy multi-branch routes within the Soroban instruction budget. |
+
+`deadline` is an `Option<u64>`, a ledger timestamp in seconds. Only `None`
+means "no deadline"; `0` is a time in the past and fails. On the wire a present
+`Option<u64>` is the bare `u64`, so clients that send a plain `u64` need no
+change.
+
+The contract deployed at the address below predates the December 2026 audit
+fixes and still has four further entry points (`swap_soroswap`, `swap_aqua`,
+`swap_phoenix`, `swap_aqua_then_soroswap`) and a plain `u64` deadline where
+`0` means none. See
+[`docs/security/AUDIT-2026-12-FIXES.md`](./docs/security/AUDIT-2026-12-FIXES.md).
 
 ### Plan model
 
@@ -78,7 +85,7 @@ Hop    { venue, pool, token_in, token_out, <venue-specific fields> }
 
 The contract splits `amount_in` across strands by integer `parts`
 (`strand_in = floor(amount_in * parts / total_parts)`, the last strand
-taking the remainder), runs each strand's hops sequentially (each hop
+taking the remainder; `parts == 0` is rejected), runs each strand's hops sequentially (each hop
 consuming the previous hop's output), sums the strand outputs, checks
 `amount_out_min`, and forwards the proceeds to `user`.
 
@@ -109,38 +116,56 @@ redeployment.
   hop must consume the previous hop's `token_out`, and the last hop must
   produce `token_out`.
 - `deadline` is enforced on-chain, not delegated to the venue.
+- The input must arrive in full. A token that keeps a cut of the transfer into
+  the contract is rejected, so a swap can never spend tokens that were already
+  at the contract's address.
 - Amounts are validated before any cast or transfer; self-swaps and
   degenerate hops are rejected.
 - No funds are retained: after execution the contract's balances of the
   tokens involved are zero.
 
+### Tokens with their own transfer rules
+
+The contract measures its own balances and knows nothing about how a token
+implements transfers, so not every token can be swapped, and with some the
+result is less than expected:
+
+- a Stellar asset whose issuer requires authorization reverts unless the issuer
+  has authorized the contract's address;
+- a token that takes a fee on transfer reverts as the input. As the output it
+  can go through, but the fee on the final transfer comes out of what the user
+  receives: `amount_out_min` is checked on the contract's balance, before that
+  transfer;
+- a token whose balances change without a transfer (rebasing, reflection)
+  makes the before-and-after readings meaningless.
+
 ## Building and testing
 
 ```bash
 cd contracts
-make test          # stellar contract build, then cargo test --workspace
+make build         # -> target/wasm32v1-none/release/wowmax_*.wasm
+make test          # make build, then every test suite
+make verify-wasm   # make build, then compare the router wasm with the
+                   # hash recorded in public/mainnet.contracts.json
 ```
 
-Or step by step:
-
-```bash
-cd contracts
-stellar contract build              # -> target/wasm32v1-none/release/wowmax_*.wasm
-cargo test --workspace              # every suite
-cargo test -p wowmax-stellar-router # the executor only
-```
+After a `make build`, the executor suite alone is
+`cargo test --locked -p wowmax-stellar-router`.
 
 The workspace must be built before any test suite is compiled: the adapter
 suites import the `.wasm` artifacts of other crates.
 
 The executor test suite covers the splitter arithmetic and remainder
-handling, the slippage guard, token continuity, input validation, and a
-regression in which a venue reports a larger output than it delivers. It
-also reports the CPU budget consumed by a deliberately heavy plan
-(`cargo test -- --nocapture`).
+handling, the slippage guard, token continuity, input validation, and venues
+that misbehave. It also drives real Soroswap, Aquarius and Phoenix contracts,
+alone and mixed in one route, through both entry points. It reports the CPU
+budget consumed by a deliberately heavy plan (`cargo test -- --nocapture`).
 
-Requires `stellar` CLI 26+ and the `wasm32v1-none` target. Produces
-`contracts/target/wasm32v1-none/release/wowmax_stellar_router.wasm`.
+The build is reproducible only with the exact tools it is pinned to: Rust
+1.95.0, which rustup installs by itself from `rust-toolchain.toml`, and
+Stellar CLI 26.0.0. The Makefiles refuse any other version. Before a
+deployment, run `make verify-wasm` and check that CI is green on the same
+commit: both compare the wasm with the same recorded hash.
 
 ## Security
 

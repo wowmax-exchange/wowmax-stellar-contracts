@@ -13,6 +13,10 @@ exposing six entry points: `swap`, `swap_soroswap`, `swap_aqua`,
 `swap_phoenix`, `swap_aqua_then_soroswap`, `swap_merge`. The contract has no
 admin function and no upgrade path; replacement is by redeployment.
 
+> The sources have since moved on: the December 2026 audit fixes leave two
+> entry points, `swap` and `swap_merge`, and are not deployed yet. See
+> [AUDIT-2026-12-FIXES.md](AUDIT-2026-12-FIXES.md).
+
 Explicitly **out of scope**, and why:
 
 | Component | Why out of scope |

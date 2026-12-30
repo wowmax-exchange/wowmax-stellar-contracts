@@ -3,9 +3,9 @@
 Binary artifacts of external protocols, committed so that the adapter test
 suites can run against real venue contracts instead of mocks. They are test
 fixtures only: none is deployed by this project, and the executor contract
-(`contracts/router`, the audit target) imports none of them — its suite runs
-against an in-repo mock venue and against Soroswap contracts built from source
-in this workspace.
+(`contracts/router`, the audit target) does not depend on any of them. Its test
+suite does: besides an in-repo mock venue, it runs against the Soroswap,
+Aquarius and Phoenix binaries listed here, through `contracts/test-utils`.
 
 Provenance. These binaries were inherited from the Soroswap-Aggregator
 project, which this workspace was originally forked from, and have been
@@ -16,11 +16,11 @@ repository, pinned by sha256.
 
 An auditor who needs a specific fixture matched to upstream source can compare
 these digests against a build of the corresponding protocol's own repository —
-Soroswap, Aquarius, Phoenix and Comet all publish theirs. None of these blobs
-is deployed by this project, none is imported by the audit target, and the
-executor's own test suite runs against contracts built from source in this
-workspace plus an in-repo mock, so no security property of the audited
-contract depends on their provenance.
+Soroswap, Phoenix and Comet publish theirs; the Aquarius repository is no
+longer public. None of these blobs is deployed by this project or linked into
+the audit target. They are not the versions live on mainnet either, so a test
+that passes against them shows that the executor drives that version of the
+venue correctly, not today's.
 
 ## Inventory
 
