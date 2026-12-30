@@ -17,6 +17,16 @@
         "swap_merge"
       ],
       "note": "Immutable: no admin function and no upgrade path. Tokens sent to this address outside a swap, or unsolicited tokens side-transferred by a venue in an asset the route did not declare, cannot be recovered by anyone."
+    },
+    "executorCandidate": {
+      "name": "wowmax-stellar-router",
+      "status": "not deployed",
+      "wasmSha256": "9c25b42a6f3131f7415e1d063c8e3c95bdd7e75eae434c127692fc2097854ff7",
+      "entrypoints": [
+        "swap",
+        "swap_merge"
+      ],
+      "note": "Next executor, with the fixes for the December 2026 audit (docs/security/AUDIT-2026-12-FIXES.md). wasmSha256 is what these sources build to under the pinned toolchain; contracts/Makefile verify-wasm and CI check it. On deployment this entry replaces contracts.executor and is removed."
     }
   },
   "superseded": [

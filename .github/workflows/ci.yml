@@ -11,10 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pinned deliberately. The wasm this repository builds is byte-identical
-      # to the contract deployed on mainnet only under this exact toolchain,
-      # and that correspondence is the point of the check. A floating stable
-      # would verify a different artifact than the one we claim.
+      # Pinned deliberately, to the versions in rust-toolchain.toml and
+      # contracts/toolchain.mk. The wasm is reproducible only under this exact
+      # toolchain, and that is the point of the hash check below. The Makefile
+      # refuses to build with any other version, so the three places cannot
+      # drift apart unnoticed.
       - name: Install the pinned toolchain
         uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -43,19 +44,15 @@ jobs:
       # suite is compiled.
       - name: Build the contracts
         working-directory: contracts
-        run: stellar contract build
+        run: make build
 
       - name: Run every test suite
         working-directory: contracts
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
-      # The repository must reproduce the deployed bytecode. If this ever
-      # diverges, the claim in docs/security/TEST-EVIDENCE.md is stale.
-      - name: Verify the wasm matches the deployed contract
+      # The sources must build to the hash recorded in
+      # public/mainnet.contracts.json: the next contract to deploy while there
+      # is one, otherwise the deployed contract.
+      - name: Verify the router wasm against the recorded hash
         working-directory: contracts
-        run: |
-          EXPECTED=$(python3 -c "import json;print(json.load(open('../public/mainnet.contracts.json'))['contracts']['executor']['wasmSha256'])")
-          ACTUAL=$(sha256sum target/wasm32v1-none/release/wowmax_stellar_router.wasm | cut -d' ' -f1)
-          echo "expected: $EXPECTED"
-          echo "actual:   $ACTUAL"
-          test "$EXPECTED" = "$ACTUAL"
+        run: python3 scripts/wasm_hash.py check

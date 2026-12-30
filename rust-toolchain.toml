@@ -1,0 +1,8 @@
+# The exact compiler the released wasm is built with. A different version
+# produces different bytes, and the hash of a deployed contract could then not
+# be checked against these sources.
+[toolchain]
+channel = "1.95.0"
+targets = ["wasm32v1-none"]
+components = ["rustfmt"]
+profile = "minimal"

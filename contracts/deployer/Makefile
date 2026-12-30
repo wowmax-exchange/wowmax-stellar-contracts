@@ -1,12 +1,14 @@
-default: build
+include ../toolchain.mk
+
+.DEFAULT_GOAL := build
 
 all: test
 
 test:
-	cargo test
+	cargo test --locked
 
-build:
-	stellar contract build
+build: check-toolchain
+	$(CONTRACT_BUILD)
 
 fmt:
 	cargo fmt --all --check
