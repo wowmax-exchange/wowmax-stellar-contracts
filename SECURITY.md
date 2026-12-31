@@ -58,11 +58,15 @@ those statements are in [docs/security/](docs/security/).
 
 ## Known open items
 
-Recorded here so nobody spends time rediscovering them:
+These concern the deployed contract. Recorded here so nobody spends time
+rediscovering them:
 
 * The executor emits no contract events of its own; execution is reconstructed
   from token transfer events and transaction metadata.
 * Failures surface as panic messages rather than typed contract errors.
 
-Both are attribution gaps rather than fund-safety issues, and both are queued
-for the next redeployment — the deployed contract cannot be upgraded in place.
+Both are attribution gaps rather than fund-safety issues. The sources already
+close them, together with the findings of the December 2026 audit
+([docs/security/AUDIT-2026-12-FIXES.md](docs/security/AUDIT-2026-12-FIXES.md)).
+The deployed contract cannot be upgraded in place, so this takes effect with
+the next deployment.

@@ -49,8 +49,8 @@ the raw build and test output rather than transcribed.
 ## Known open findings
 
 Declared up front rather than left for the audit to discover. Both are
-attribution gaps under Repudiation in the threat model, and both require a
-redeployment because the contract is immutable:
+attribution gaps under Repudiation in the threat model. The sources now close
+both; the deployed contract is immutable and keeps them until it is replaced:
 
 1. The executor emits **no contract events of its own**; execution is
    reconstructed from SAC transfer events and transaction metadata.

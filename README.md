@@ -71,8 +71,8 @@ change.
 
 The contract deployed at the address below predates the December 2026 audit
 fixes and still has four further entry points (`swap_soroswap`, `swap_aqua`,
-`swap_phoenix`, `swap_aqua_then_soroswap`) and a plain `u64` deadline where
-`0` means none. See
+`swap_phoenix`, `swap_aqua_then_soroswap`), a plain `u64` deadline where `0`
+means none, and neither error codes nor events of its own. See
 [`docs/security/AUDIT-2026-12-FIXES.md`](./docs/security/AUDIT-2026-12-FIXES.md).
 
 ### Plan model
@@ -88,6 +88,25 @@ The contract splits `amount_in` across strands by integer `parts`
 taking the remainder; `parts == 0` is rejected), runs each strand's hops sequentially (each hop
 consuming the previous hop's output), sums the strand outputs, checks
 `amount_out_min`, and forwards the proceeds to `user`.
+
+### Errors and events
+
+A refused call returns one of the codes in
+[`error.rs`](./contracts/router/src/error.rs), for example `7004`
+(`DeadlinePassed`) or `7033` (`AmountOutMinNotMet`). When a venue or a token
+fails inside the route, its own code reaches the caller unchanged. The
+executor's codes start at 7000, above all codes used by the three venues and by
+Stellar Asset Contracts, so the number tells who refused.
+
+A successful call publishes one event, whichever function was called:
+
+```
+topics: "swap", user, token_in, token_out
+data:   { amount_in, amount_out_min, amount_out, entry_point }
+```
+
+`amount_out` is what the user was paid, and `entry_point` is `swap` or
+`swap_merge`. The swaps on each venue are in the events of the venues.
 
 ## Mainnet validation
 
