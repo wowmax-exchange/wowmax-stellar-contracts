@@ -13,15 +13,16 @@
 
 extern crate std;
 
-use soroban_sdk::testutils::Address as _;
-use soroban_sdk::{vec, Address, BytesN, Env, Vec};
+use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::xdr::ScErrorType;
+use soroban_sdk::{vec, Address, BytesN, Env, Event as _, Symbol, Vec};
 use test_utils::aqua_setup::{AquaFixture, AquaPool};
 use test_utils::phoenix_setup::{
     deploy_and_initialize_factory, deploy_and_initialize_lp, lp_contract,
 };
 use test_utils::soroswap_setup::{SoroswapTest, TokenClient};
 
-use crate::{Fill, Hop, Stage, Strand, WowmaxAggregator, WowmaxAggregatorClient};
+use crate::{event, Fill, Hop, Stage, Strand, WowmaxAggregator, WowmaxAggregatorClient};
 
 const SOROSWAP: u32 = 0;
 const AQUARIUS: u32 = 1;
@@ -164,30 +165,44 @@ impl<'a> Fixture<'a> {
     }
 
     fn swap(&self, from: u32, to: u32, min: i128, plan: &Vec<Strand>) -> i128 {
-        self.run(from, to, |user, token_in, token_out| {
+        self.run("swap", from, to, min, |user, token_in, token_out| {
             self.client.swap(user, token_in, token_out, &AMOUNT, &min, &self.deadline, plan)
         })
     }
 
     fn swap_merge(&self, from: u32, to: u32, min: i128, stages: &Vec<Stage>) -> i128 {
-        self.run(from, to, |user, token_in, token_out| {
+        self.run("swap_merge", from, to, min, |user, token_in, token_out| {
             self.client.swap_merge(user, token_in, token_out, &AMOUNT, &min, &self.deadline, stages)
         })
     }
 
     /// Run a route and check what must hold for every one of them: the user
-    /// paid exactly AMOUNT, received exactly what the call returned, and the
-    /// executor kept nothing.
+    /// paid exactly AMOUNT, received exactly what the call returned, the
+    /// executor kept nothing, and it published one event that says so.
     fn run(
         &self,
+        entry_point: &str,
         from: u32,
         to: u32,
+        min: i128,
         call: impl Fn(&Address, &Address, &Address) -> i128,
     ) -> i128 {
         let user = &self.t.user;
         let (tin, tout) = (self.token(from), self.token(to));
         let (in_before, out_before) = (tin.balance(user), tout.balance(user));
         let out = call(user, &tin.address, &tout.address);
+        // Read before anything else is invoked: only the last call's are kept.
+        let events = self.env().events().all().filter_by_contract(&self.executor);
+        let expected = event::Swap {
+            user: user.clone(),
+            token_in: tin.address.clone(),
+            token_out: tout.address.clone(),
+            amount_in: AMOUNT,
+            amount_out_min: min,
+            amount_out: out,
+            entry_point: Symbol::new(self.env(), entry_point),
+        };
+        assert_eq!(events, [expected.to_xdr(self.env(), &self.executor)]);
         assert!(out > 0, "no output");
         assert_eq!(tin.balance(user), in_before - AMOUNT, "input not spent exactly");
         assert_eq!(tout.balance(user), out_before + out, "payout differs from the return value");
@@ -382,7 +397,7 @@ fn phoenix_applies_its_own_spread_cap() {
 }
 
 #[test]
-#[should_panic(expected = "aqua pool tokens do not match the hop")]
+#[should_panic(expected = "Error(Contract, #7023)")] // AquariusTokensMismatch
 fn aqua_pool_tokens_of_another_pair_revert() {
     let f = setup();
     let mut hop = f.hop(AQUARIUS, 0, 1);
@@ -393,13 +408,36 @@ fn aqua_pool_tokens_of_another_pair_revert() {
 
 /// Aquarius pools with more than two tokens are out of the router's scope.
 #[test]
-#[should_panic(expected = "aqua pool must have exactly two tokens")]
+#[should_panic(expected = "Error(Contract, #7022)")] // AquariusPoolNotPair
 fn aqua_pool_with_three_tokens_reverts() {
     let f = setup();
     let mut fill = f.fill(AQUARIUS, 0, 1, 1);
     fill.aqua_pool_tokens.push_back(f.token(2).address.clone());
     let stages = vec![f.env(), f.stage(0, &[fill])];
     f.swap_merge(0, 1, 0, &stages);
+}
+
+/// A failure inside a venue or token reaches the caller with that contract's
+/// own code, and those stay below 7000. Without this an integrator could not
+/// tell "Phoenix refused the spread" from a refusal by the executor.
+#[test]
+fn venue_and_token_errors_keep_their_own_codes() {
+    let f = setup();
+    let (tin, tout) = (&f.token(0).address, &f.token(1).address);
+    let error = |user: &Address, venue: u32, amount: i128| {
+        let plan = vec![f.env(), f.strand(1, &[f.hop(venue, 0, 1)])];
+        let r = f.client.try_swap(user, tin, tout, &amount, &0, &f.deadline, &plan);
+        r.err().unwrap().unwrap()
+    };
+    let user = &f.t.user;
+    let codes = [
+        error(user, PHOENIX, RESERVE / 2),                    // spread cap
+        error(user, SOROSWAP, 1),                             // too little to swap
+        error(&Address::generate(f.env()), SOROSWAP, AMOUNT), // no balance
+    ];
+    for e in codes {
+        assert!(e.is_type(ScErrorType::Contract) && e.get_code() < 7000, "{e:?}");
+    }
 }
 
 /// Naming a Phoenix pool that does not trade the hop's input must revert:
@@ -419,7 +457,7 @@ fn phoenix_pool_of_another_pair_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "bad venue")]
+#[should_panic(expected = "Error(Contract, #7020)")] // UnknownVenue
 fn unknown_venue_reverts() {
     let f = setup();
     let mut hop = f.hop(PHOENIX, 0, 1);

@@ -16,15 +16,22 @@
 //!   swap_merge  — Vec<Stage>: topologically-ordered DAG, one swap per
 //!                 graph edge (on-chain fan-in)
 //!
+//! Every refusal carries a code from `Error`, and every successful call
+//! publishes one `event::Swap`.
+//!
 //! No admin, no upgrade path, no contract storage. Replacement is by
 //! redeployment.
 
 use soroban_sdk::auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation};
 use soroban_sdk::Map;
 use soroban_sdk::{
-    contract, contractimpl, contracttype, symbol_short, token, vec, Address, BytesN, Env,
-    IntoVal, Symbol, Val, Vec,
+    contract, contractimpl, contracttype, panic_with_error, symbol_short, token, vec, Address,
+    BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
+
+mod error;
+pub mod event;
+pub use error::Error;
 
 /// One edge of a route: a single swap on one venue. Flat struct (all
 /// fields present); the off-chain planner fills the fields the venue uses
@@ -106,12 +113,12 @@ fn soroswap_deadline(deadline: Option<u64>) -> u64 {
 /// transfer. `amount_in as u128` on a negative i128 wraps to a huge u128
 /// (an `as` cast is not covered by overflow-checks), so this guard is the
 /// only thing standing between a malformed plan and the Aquarius call.
-fn require_amounts(amount_in: i128, amount_out_min: i128) {
+fn require_amounts(env: &Env, amount_in: i128, amount_out_min: i128) {
     if amount_in <= 0 {
-        panic!("amount_in must be positive");
+        panic_with_error!(env, Error::AmountInNotPositive);
     }
     if amount_out_min < 0 {
-        panic!("amount_out_min must be non-negative");
+        panic_with_error!(env, Error::AmountOutMinNegative);
     }
 }
 
@@ -121,7 +128,7 @@ fn require_amounts(amount_in: i128, amount_out_min: i128) {
 fn require_deadline(env: &Env, deadline: Option<u64>) {
     if let Some(d) = deadline {
         if env.ledger().timestamp() > d {
-            panic!("deadline passed");
+            panic_with_error!(env, Error::DeadlinePassed);
         }
     }
 }
@@ -135,7 +142,7 @@ fn pull_input(env: &Env, token: &Address, user: &Address, contract: &Address, am
     let before: i128 = client.balance(contract);
     client.transfer(user, contract, &amount);
     if client.balance(contract) - before != amount {
-        panic!("input not received in full");
+        panic_with_error!(env, Error::InputNotReceived);
     }
 }
 
@@ -146,7 +153,7 @@ fn pull_input(env: &Env, token: &Address, user: &Address, contract: &Address, am
 fn require_consumed(env: &Env, token: &Address, contract: &Address, before: i128, expected: i128) {
     let after: i128 = token::Client::new(env, token).balance(contract);
     if before - after != expected {
-        panic!("venue did not consume the exact input");
+        panic_with_error!(env, Error::InputNotConsumed);
     }
 }
 
@@ -157,18 +164,28 @@ fn require_consumed(env: &Env, token: &Address, contract: &Address, before: i128
 /// claims to swap. Pin both endpoints (and, for Soroswap, the exact
 /// two-token shape the off-chain planner always emits) so the plan cannot
 /// desync the venue call from the accounting around it.
-fn require_soroswap_path(path: &Vec<Address>, token_in: &Address, token_out: &Address) {
-    if path.len() != 2 {
-        panic!("soroswap path must be [token_in, token_out]");
-    }
-    if path.get(0).unwrap() != token_in.clone() || path.get(1).unwrap() != token_out.clone() {
-        panic!("soroswap path endpoints mismatch");
+fn require_soroswap_path(
+    env: &Env,
+    path: &Vec<Address>,
+    token_in: &Address,
+    token_out: &Address,
+) {
+    if path.len() != 2
+        || path.get(0).unwrap() != token_in.clone()
+        || path.get(1).unwrap() != token_out.clone()
+    {
+        panic_with_error!(env, Error::SoroswapPathMismatch);
     }
 }
 
-fn require_aqua_tokens(tokens: &Vec<Address>, token_in: &Address, token_out: &Address) {
+fn require_aqua_tokens(
+    env: &Env,
+    tokens: &Vec<Address>,
+    token_in: &Address,
+    token_out: &Address,
+) {
     if tokens.len() != 2 {
-        panic!("aqua pool must have exactly two tokens");
+        panic_with_error!(env, Error::AquariusPoolNotPair);
     }
     let a = tokens.get(0).unwrap();
     let b = tokens.get(1).unwrap();
@@ -176,16 +193,16 @@ fn require_aqua_tokens(tokens: &Vec<Address>, token_in: &Address, token_out: &Ad
     let to = token_out.clone();
     // Order is pool-defined, so accept either arrangement of the pair.
     if !((a == ti && b == to) || (a == to && b == ti)) {
-        panic!("aqua pool tokens do not match the hop");
+        panic_with_error!(env, Error::AquariusTokensMismatch);
     }
 }
 
 /// The end-to-end input and output token must differ: both entry points
 /// measure the contract's token_out balance delta, and a self-swap would
 /// fold the pulled input into that delta.
-fn require_distinct(token_in: &Address, token_out: &Address) {
+fn require_distinct(env: &Env, token_in: &Address, token_out: &Address) {
     if token_in == token_out {
-        panic!("token_in equals token_out");
+        panic_with_error!(env, Error::SameToken);
     }
 }
 
@@ -217,14 +234,14 @@ impl WowmaxAggregator {
         plan: Vec<Strand>,
     ) -> i128 {
         user.require_auth();
-        require_amounts(amount_in, amount_out_min);
-        require_distinct(&token_in, &token_out);
+        require_amounts(&env, amount_in, amount_out_min);
+        require_distinct(&env, &token_in, &token_out);
         require_deadline(&env, deadline);
         let contract = env.current_contract_address();
 
         let n = plan.len();
         if n == 0 {
-            panic!("empty plan");
+            panic_with_error!(&env, Error::EmptyPlan);
         }
 
         let out_before: i128 = token::Client::new(&env, &token_out).balance(&contract);
@@ -240,7 +257,7 @@ impl WowmaxAggregator {
         while i < n {
             let parts = plan.get(i).unwrap().parts;
             if parts == 0 {
-                panic!("strand parts must be positive");
+                panic_with_error!(&env, Error::ZeroWeight);
             }
             total_parts += parts as i128;
             i += 1;
@@ -262,7 +279,7 @@ impl WowmaxAggregator {
             let hops = strand.hops;
             let hn = hops.len();
             if hn == 0 {
-                panic!("empty strand");
+                panic_with_error!(&env, Error::EmptyBranch);
             }
             let mut hop_in: i128 = strand_in;
             let mut h = 0u32;
@@ -275,17 +292,17 @@ impl WowmaxAggregator {
                 // strand's proceeds, or residue) instead of this hop's
                 // input.
                 if hop.token_in == hop.token_out {
-                    panic!("degenerate hop");
+                    panic_with_error!(&env, Error::SameTokenHop);
                 }
                 if h == 0 {
                     if hop.token_in != token_in {
-                        panic!("strand must start at token_in");
+                        panic_with_error!(&env, Error::WrongFirstToken);
                     }
                 } else if hop.token_in != hops.get(h - 1).unwrap().token_out {
-                    panic!("hop token mismatch");
+                    panic_with_error!(&env, Error::BrokenHopChain);
                 }
                 if h == hn - 1 && hop.token_out != token_out {
-                    panic!("strand must end at token_out");
+                    panic_with_error!(&env, Error::WrongLastToken);
                 }
 
                 // Measure what the venue actually delivered AND that it
@@ -307,14 +324,14 @@ impl WowmaxAggregator {
                 } else if hop.venue == 2 {
                     exec_phoenix_edge(&env, &contract, &hop.pool, &hop.token_in, hop_in, deadline);
                 } else {
-                    panic!("bad venue");
+                    panic_with_error!(&env, Error::UnknownVenue);
                 }
                 require_consumed(&env, &hop.token_in, &contract, src_before, hop_in);
                 let hop_after: i128 =
                     token::Client::new(&env, &hop.token_out).balance(&contract);
                 let out: i128 = hop_after - hop_before;
                 if out <= 0 {
-                    panic!("hop produced no output");
+                    panic_with_error!(&env, Error::NoOutput);
                 }
                 hop_in = out;
                 h += 1;
@@ -327,14 +344,24 @@ impl WowmaxAggregator {
         let out_after: i128 = token::Client::new(&env, &token_out).balance(&contract);
         let total_out: i128 = out_after - out_before;
         if total_out <= 0 {
-            panic!("no output");
+            panic_with_error!(&env, Error::NoOutput);
         }
         if total_out < amount_out_min {
-            panic!("amount_out_min not met");
+            panic_with_error!(&env, Error::AmountOutMinNotMet);
         }
 
         // Forward all proceeds to the user.
         token::Client::new(&env, &token_out).transfer(&contract, &user, &total_out);
+        event::Swap {
+            user,
+            token_in,
+            token_out,
+            amount_in,
+            amount_out_min,
+            amount_out: total_out,
+            entry_point: symbol_short!("swap"),
+        }
+        .publish(&env);
         total_out
     }
 
@@ -362,14 +389,14 @@ impl WowmaxAggregator {
         stages: Vec<Stage>,
     ) -> i128 {
         user.require_auth();
-        require_amounts(amount_in, amount_out_min);
-        require_distinct(&token_in, &token_out);
+        require_amounts(&env, amount_in, amount_out_min);
+        require_distinct(&env, &token_in, &token_out);
         require_deadline(&env, deadline);
         let contract = env.current_contract_address();
 
         let n = stages.len();
         if n == 0 {
-            panic!("empty stages");
+            panic_with_error!(&env, Error::EmptyPlan);
         }
 
         // Net-of-dust: measure token_out gained by THIS call.
@@ -393,13 +420,13 @@ impl WowmaxAggregator {
 
             let bal: i128 = avail.get(stage_token.clone()).unwrap_or(0);
             if bal <= 0 {
-                panic!("stage token has no current-call balance");
+                panic_with_error!(&env, Error::StageTokenNotHeld);
             }
 
             let fills = stage.fills;
             let fcount = fills.len();
             if fcount == 0 {
-                panic!("empty stage");
+                panic_with_error!(&env, Error::EmptyBranch);
             }
 
             let mut total_parts: i128 = 0;
@@ -408,7 +435,7 @@ impl WowmaxAggregator {
                 // Same rule as in `swap`: no zero-weight branches.
                 let parts = fills.get(fi).unwrap().parts;
                 if parts == 0 {
-                    panic!("fill parts must be positive");
+                    panic_with_error!(&env, Error::ZeroWeight);
                 }
                 total_parts += parts as i128;
                 fi += 1;
@@ -426,13 +453,13 @@ impl WowmaxAggregator {
                 allocated += fill_in;
 
                 if fill.token_out == stage_token {
-                    panic!("degenerate fill");
+                    panic_with_error!(&env, Error::SameTokenHop);
                 }
                 // A fill that receives nothing is a malformed plan (a split
                 // too fine for the pooled amount), not a no-op to skip
                 // silently. `swap` rejects the equivalent hop too.
                 if fill_in <= 0 {
-                    panic!("fill amount must be positive");
+                    panic_with_error!(&env, Error::ShareRoundsToZero);
                 }
                 {
                     let src_before: i128 =
@@ -454,14 +481,14 @@ impl WowmaxAggregator {
                             &env, &contract, &fill.pool, &stage_token, fill_in, deadline,
                         );
                     } else {
-                        panic!("bad venue");
+                        panic_with_error!(&env, Error::UnknownVenue);
                     }
                     require_consumed(&env, &stage_token, &contract, src_before, fill_in);
                     let dst_after: i128 =
                         token::Client::new(&env, &fill.token_out).balance(&contract);
                     let produced: i128 = dst_after - dst_before;
                     if produced <= 0 {
-                        panic!("fill produced no output");
+                        panic_with_error!(&env, Error::NoOutput);
                     }
                     let src_left: i128 = avail.get(stage_token.clone()).unwrap_or(0) - fill_in;
                     avail.set(stage_token.clone(), src_left);
@@ -482,7 +509,7 @@ impl WowmaxAggregator {
         while ki < kn {
             let k = keys.get(ki).unwrap();
             if k != token_out && avail.get(k.clone()).unwrap_or(0) != 0 {
-                panic!("plan leaves an unconsumed balance");
+                panic_with_error!(&env, Error::UnspentToken);
             }
             ki += 1;
         }
@@ -503,16 +530,26 @@ impl WowmaxAggregator {
         let out_after: i128 = token::Client::new(&env, &token_out).balance(&contract);
         let actual_out: i128 = out_after - out_before;
         if actual_out < tracked_out {
-            panic!("accounting mismatch");
+            panic_with_error!(&env, Error::AccountingMismatch);
         }
         if actual_out <= 0 {
-            panic!("no output");
+            panic_with_error!(&env, Error::NoOutput);
         }
         if actual_out < amount_out_min {
-            panic!("amount_out_min not met");
+            panic_with_error!(&env, Error::AmountOutMinNotMet);
         }
 
         token::Client::new(&env, &token_out).transfer(&contract, &user, &actual_out);
+        event::Swap {
+            user,
+            token_in,
+            token_out,
+            amount_in,
+            amount_out_min,
+            amount_out: actual_out,
+            entry_point: Symbol::new(&env, "swap_merge"),
+        }
+        .publish(&env);
         actual_out
     }
 }
@@ -537,9 +574,9 @@ fn exec_soroswap_edge(
     deadline: Option<u64>,
 ) {
     if amount_in <= 0 {
-        panic!("hop amount must be positive");
+        panic_with_error!(env, Error::ShareRoundsToZero);
     }
-    require_soroswap_path(path, token_in, token_out);
+    require_soroswap_path(env, path, token_in, token_out);
     let transfer_args: Vec<Val> = vec![
         env,
         contract.into_val(env),
@@ -568,7 +605,7 @@ fn exec_soroswap_edge(
     let amounts: Vec<i128> =
         env.invoke_contract(router, &Symbol::new(env, "swap_exact_tokens_for_tokens"), args);
     if amounts.is_empty() {
-        panic!("empty router response");
+        panic_with_error!(env, Error::EmptyVenueResponse);
     }
 }
 
@@ -583,9 +620,9 @@ fn exec_aqua_edge(
     amount_in: i128,
 ) {
     if amount_in <= 0 {
-        panic!("hop amount must be positive");
+        panic_with_error!(env, Error::ShareRoundsToZero);
     }
-    require_aqua_tokens(pool_tokens, token_in, token_out);
+    require_aqua_tokens(env, pool_tokens, token_in, token_out);
     let transfer_args: Vec<Val> = vec![
         env,
         contract.into_val(env),
@@ -631,7 +668,7 @@ fn exec_phoenix_edge(
     deadline: Option<u64>,
 ) {
     if amount_in <= 0 {
-        panic!("hop amount must be positive");
+        panic_with_error!(env, Error::ShareRoundsToZero);
     }
     let transfer_args: Vec<Val> = vec![
         env,

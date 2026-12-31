@@ -230,7 +230,7 @@ fn real_pool_split_across_two_strands() {
 }
 
 #[test]
-#[should_panic(expected = "amount_out_min not met")]
+#[should_panic(expected = "Error(Contract, #7033)")] // AmountOutMinNotMet
 fn real_pool_slippage_guard_reverts() {
     let f = setup();
     let amount_in: i128 = 1_000_000_000_000_000;

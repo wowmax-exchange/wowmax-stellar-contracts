@@ -21,7 +21,7 @@
     "executorCandidate": {
       "name": "wowmax-stellar-router",
       "status": "not deployed",
-      "wasmSha256": "9c25b42a6f3131f7415e1d063c8e3c95bdd7e75eae434c127692fc2097854ff7",
+      "wasmSha256": "164fc123b0bcf063ca7da3f903ee73b8ba60644c1262c0f449ae57eab5a019e7",
       "entrypoints": [
         "swap",
         "swap_merge"

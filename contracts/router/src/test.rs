@@ -14,13 +14,14 @@
 
 extern crate std;
 
-use soroban_sdk::testutils::{Address as _, Ledger as _};
+use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, token, vec, Address, BytesN, Env, Error, IntoVal, Val,
-    Vec,
+    contract, contractimpl, map, symbol_short, token, vec, Address, BytesN, Env, Error, Event as _,
+    IntoVal, Map, Symbol, Val, Vec,
 };
 
-use crate::{Fill, Hop, Stage, Strand, WowmaxAggregator, WowmaxAggregatorClient};
+use crate::Error as E;
+use crate::{event, Fill, Hop, Stage, Strand, WowmaxAggregator, WowmaxAggregatorClient};
 
 // ----------------------------- mock venue -----------------------------
 
@@ -46,7 +47,8 @@ impl MockVenue {
 
     /// Hostile behaviour switch.
     /// 0 = honest, 1 = deliver output but never pull the input,
-    /// 2 = pull only part of the authorized input.
+    /// 2 = pull only part of the authorized input,
+    /// 3 = honest, but report no amounts at all.
     pub fn set_mode(env: Env, mode: u32) {
         env.storage().instance().set(&symbol_short!("mode"), &mode);
     }
@@ -85,7 +87,7 @@ impl MockVenue {
 
         // Pull the input exactly as the real router does — unless we are
         // told to misbehave.
-        if mode == 0 {
+        if mode == 0 || mode == 3 {
             token::Client::new(&env, &token_in).transfer(&to, &pool, &amount_in);
         } else if mode == 2 {
             let partial = amount_in / 2;
@@ -105,6 +107,9 @@ impl MockVenue {
             token::Client::new(&env, &side_token).transfer(&me, &to, &side_amount);
         }
 
+        if mode == 3 {
+            return vec![&env];
+        }
         vec![&env, amount_in, delivered + bonus]
     }
 }
@@ -231,7 +236,7 @@ fn inflated_report_is_ignored() {
 }
 
 #[test]
-#[should_panic(expected = "amount_out_min not met")]
+#[should_panic(expected = "Error(Contract, #7033)")] // AmountOutMinNotMet
 fn slippage_guard_reverts() {
     let f = setup(1, 1, 0);
     let plan = vec![
@@ -244,7 +249,7 @@ fn slippage_guard_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "strand must start at token_in")]
+#[should_panic(expected = "Error(Contract, #7015)")] // WrongFirstToken
 fn plan_must_start_at_token_in() {
     let f = setup(1, 1, 0);
     // Hop claims token_b as its input while the call declares token_a.
@@ -256,7 +261,7 @@ fn plan_must_start_at_token_in() {
 }
 
 #[test]
-#[should_panic(expected = "strand must end at token_out")]
+#[should_panic(expected = "Error(Contract, #7017)")] // WrongLastToken
 fn plan_must_end_at_token_out() {
     let f = setup(1, 1, 0);
     let token_c = env_token(&f.env);
@@ -268,7 +273,7 @@ fn plan_must_end_at_token_out() {
 }
 
 #[test]
-#[should_panic(expected = "empty plan")]
+#[should_panic(expected = "Error(Contract, #7010)")] // EmptyPlan
 fn empty_plan_reverts() {
     let f = setup(1, 1, 0);
     let plan: Vec<Strand> = vec![&f.env];
@@ -278,7 +283,7 @@ fn empty_plan_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "amount_in must be positive")]
+#[should_panic(expected = "Error(Contract, #7001)")] // AmountInNotPositive
 fn non_positive_amount_reverts() {
     let f = setup(1, 1, 0);
     let plan = vec![
@@ -291,7 +296,7 @@ fn non_positive_amount_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "token_in equals token_out")]
+#[should_panic(expected = "Error(Contract, #7003)")] // SameToken
 fn self_swap_reverts() {
     let f = setup(1, 1, 0);
     let plan = vec![
@@ -304,7 +309,7 @@ fn self_swap_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "deadline passed")]
+#[should_panic(expected = "Error(Contract, #7004)")] // DeadlinePassed
 fn expired_deadline_reverts() {
     let f = setup(1, 1, 0);
     let plan = vec![
@@ -412,7 +417,7 @@ fn merge_happy_path_two_stages() {
 /// H-01 regression. The contract is pre-loaded with token V. A plan that
 /// names V as a stage token must not be able to spend it.
 #[test]
-#[should_panic(expected = "stage token has no current-call balance")]
+#[should_panic(expected = "Error(Contract, #7018)")] // StageTokenNotHeld
 fn merge_cannot_spend_pre_existing_balance() {
     let f = setup(1, 1, 0);
     let token_v = env_token(&f.env);
@@ -467,7 +472,7 @@ fn merge_sweep_attempt_leaves_balance_untouched() {
 
 /// A stage that produces a token nobody consumes is a malformed plan.
 #[test]
-#[should_panic(expected = "plan leaves an unconsumed balance")]
+#[should_panic(expected = "Error(Contract, #7019)")] // UnspentToken
 fn merge_rejects_dead_end_stage() {
     let f = setup(1, 1, 0);
     let token_c = env_token(&f.env);
@@ -497,7 +502,7 @@ fn merge_rejects_dead_end_stage() {
 /// M-01 regression: a venue that delivers output without taking the input
 /// must not be able to leave the user's funds in the contract.
 #[test]
-#[should_panic(expected = "venue did not consume the exact input")]
+#[should_panic(expected = "Error(Contract, #7031)")] // InputNotConsumed
 fn venue_that_does_not_pull_input_reverts() {
     let f = setup(1, 1, 0);
     MockVenueClient::new(&f.env, &f.venue).set_mode(&1u32);
@@ -512,7 +517,7 @@ fn venue_that_does_not_pull_input_reverts() {
 
 /// Same for partial consumption.
 #[test]
-#[should_panic(expected = "venue did not consume the exact input")]
+#[should_panic(expected = "Error(Contract, #7031)")] // InputNotConsumed
 fn venue_that_pulls_partially_reverts() {
     let f = setup(1, 1, 0);
     MockVenueClient::new(&f.env, &f.venue).set_mode(&2u32);
@@ -604,7 +609,7 @@ fn no_deadline_reaches_soroswap_as_unlimited() {
 
 /// C3 (audit, Dec 2026): 0 is the oldest possible time, not "no deadline".
 #[test]
-#[should_panic(expected = "deadline passed")]
+#[should_panic(expected = "Error(Contract, #7004)")] // DeadlinePassed
 fn zero_deadline_reverts() {
     let f = setup(1, 1, 0);
     let plan = vec![
@@ -617,7 +622,7 @@ fn zero_deadline_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "deadline passed")]
+#[should_panic(expected = "Error(Contract, #7004)")] // DeadlinePassed
 fn merge_zero_deadline_reverts() {
     let f = setup(1, 1, 0);
     let stages = vec![
@@ -668,7 +673,7 @@ fn plain_u64_deadline_is_still_a_valid_argument() {
 /// Finding B: soroswap_path is untrusted. A path whose length or endpoints
 /// disagree with the hop must be rejected, not forwarded to the venue.
 #[test]
-#[should_panic(expected = "soroswap path")]
+#[should_panic(expected = "Error(Contract, #7021)")] // SoroswapPathMismatch
 fn soroswap_path_wrong_length_reverts() {
     let f = setup(1, 1, 0);
     let mut h = hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b);
@@ -681,7 +686,7 @@ fn soroswap_path_wrong_length_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "soroswap path endpoints mismatch")]
+#[should_panic(expected = "Error(Contract, #7021)")] // SoroswapPathMismatch
 fn soroswap_path_wrong_endpoints_reverts() {
     let f = setup(1, 1, 0);
     let token_c = env_token(&f.env);
@@ -723,37 +728,37 @@ fn merge_with_weights(weights: &[u32]) {
 }
 
 #[test]
-#[should_panic(expected = "strand parts must be positive")]
+#[should_panic(expected = "Error(Contract, #7012)")] // ZeroWeight
 fn zero_weight_last_strand_reverts() {
     swap_with_weights(&[3, 1, 0]);
 }
 
 #[test]
-#[should_panic(expected = "strand parts must be positive")]
+#[should_panic(expected = "Error(Contract, #7012)")] // ZeroWeight
 fn zero_weight_first_strand_reverts() {
     swap_with_weights(&[0, 1]);
 }
 
 #[test]
-#[should_panic(expected = "strand parts must be positive")]
+#[should_panic(expected = "Error(Contract, #7012)")] // ZeroWeight
 fn zero_weight_only_strand_reverts() {
     swap_with_weights(&[0]);
 }
 
 #[test]
-#[should_panic(expected = "fill parts must be positive")]
+#[should_panic(expected = "Error(Contract, #7012)")] // ZeroWeight
 fn merge_zero_weight_last_fill_reverts() {
     merge_with_weights(&[3, 1, 0]);
 }
 
 #[test]
-#[should_panic(expected = "fill parts must be positive")]
+#[should_panic(expected = "Error(Contract, #7012)")] // ZeroWeight
 fn merge_zero_weight_first_fill_reverts() {
     merge_with_weights(&[0, 1]);
 }
 
 #[test]
-#[should_panic(expected = "fill parts must be positive")]
+#[should_panic(expected = "Error(Contract, #7012)")] // ZeroWeight
 fn merge_zero_weight_only_fill_reverts() {
     merge_with_weights(&[0]);
 }
@@ -761,9 +766,206 @@ fn merge_zero_weight_only_fill_reverts() {
 /// A positive weight whose share rounds down to nothing is still caught by
 /// the amount check.
 #[test]
-#[should_panic(expected = "fill amount must be positive")]
+#[should_panic(expected = "Error(Contract, #7013)")] // ShareRoundsToZero
 fn merge_fill_that_rounds_to_zero_reverts() {
     merge_with_weights(&[1, 1_000_000]);
+}
+
+// -------------------------------- errors ---------------------------------
+
+/// A token whose balance reads 0, 0, 100, 50 on successive calls: the venue
+/// seems to deliver 100, and half of it is gone when the route settles.
+#[contract]
+pub struct ShrinkingToken;
+
+#[contractimpl]
+impl ShrinkingToken {
+    pub fn balance(env: Env, _id: Address) -> i128 {
+        let key = symbol_short!("reads");
+        let n: u32 = env.storage().instance().get(&key).unwrap_or(0);
+        env.storage().instance().set(&key, &(n + 1));
+        [0, 0, 100, 50][n as usize]
+    }
+
+    pub fn mint(_env: Env, _to: Address, _amount: i128) {}
+}
+
+/// What the caller gets back from a refused `swap` of 1000 token_a.
+fn swap_error(f: &Fixture, plan: Vec<Strand>) -> Error {
+    let deadline = Some(2_000_000u64);
+    let r = f.client.try_swap(&f.user, &f.token_a, &f.token_b, &1_000, &1, &deadline, &plan);
+    r.err().unwrap().unwrap()
+}
+
+/// The same for `swap_merge`.
+fn merge_error(f: &Fixture, stages: Vec<Stage>) -> Error {
+    let deadline = Some(2_000_000u64);
+    let r =
+        f.client.try_swap_merge(&f.user, &f.token_a, &f.token_b, &1_000, &1, &deadline, &stages);
+    r.err().unwrap().unwrap()
+}
+
+/// Every code is reachable, and each means what its description says.
+#[test]
+fn every_refusal_has_its_own_code() {
+    let f = setup(1, 1, 0);
+    let (a, b) = (&f.token_a, &f.token_b);
+    let c = &env_token(&f.env);
+    let h = |x: &Address, y: &Address| hop(&f.env, &f.venue, &f.pool, x, y);
+    let fl = |x: &Address, y: &Address, parts: u32| fill(&f.env, &f.venue, &f.pool, x, y, parts);
+    let st = |parts: u32, hops: &[Hop]| strand(parts, Vec::from_slice(&f.env, hops));
+    let sg = |t: &Address, fills: &[Fill]| Stage {
+        token: t.clone(),
+        fills: Vec::from_slice(&f.env, fills),
+    };
+    let good = vec![&f.env, st(1, &[h(a, b)])];
+    let live = Some(2_000_000u64);
+
+    // Arguments.
+    let args = |token_out: &Address, amount: i128, min: i128, deadline: Option<u64>| -> Error {
+        let r = f.client.try_swap(&f.user, a, token_out, &amount, &min, &deadline, &good);
+        r.err().unwrap().unwrap()
+    };
+    assert_eq!(args(b, 0, 1, live), E::AmountInNotPositive.into());
+    assert_eq!(args(b, 1_000, -1, live), E::AmountOutMinNegative.into());
+    assert_eq!(args(a, 1_000, 1, live), E::SameToken.into());
+    assert_eq!(args(b, 1_000, 1, Some(999_999)), E::DeadlinePassed.into());
+    assert_eq!(args(b, 1_000, 1_001, live), E::AmountOutMinNotMet.into());
+
+    // Plans, through `swap`.
+    let swap = |plan: &[Strand]| swap_error(&f, Vec::from_slice(&f.env, plan));
+    assert_eq!(swap(&[]), E::EmptyPlan.into());
+    assert_eq!(swap(&[st(1, &[])]), E::EmptyBranch.into());
+    assert_eq!(swap(&[st(0, &[h(a, b)])]), E::ZeroWeight.into());
+    assert_eq!(swap(&[st(1, &[h(a, b)]), st(9_999, &[h(a, b)])]), E::ShareRoundsToZero.into());
+    assert_eq!(swap(&[st(1, &[h(a, a)])]), E::SameTokenHop.into());
+    assert_eq!(swap(&[st(1, &[h(c, b)])]), E::WrongFirstToken.into());
+    assert_eq!(swap(&[st(1, &[h(a, c), h(a, b)])]), E::BrokenHopChain.into());
+    assert_eq!(swap(&[st(1, &[h(a, c)])]), E::WrongLastToken.into());
+    let mut bad = h(a, b);
+    bad.venue = 3;
+    assert_eq!(swap(&[st(1, &[bad])]), E::UnknownVenue.into());
+    let mut bad = h(a, b);
+    bad.soroswap_path = vec![&f.env, a.clone(), c.clone(), b.clone()];
+    assert_eq!(swap(&[st(1, &[bad])]), E::SoroswapPathMismatch.into());
+    let mut bad = h(a, b);
+    bad.venue = 1;
+    bad.aqua_pool_tokens = vec![&f.env, a.clone()];
+    assert_eq!(swap(&[st(1, &[bad.clone()])]), E::AquariusPoolNotPair.into());
+    bad.aqua_pool_tokens = vec![&f.env, a.clone(), c.clone()];
+    assert_eq!(swap(&[st(1, &[bad])]), E::AquariusTokensMismatch.into());
+
+    // Plans, through `swap_merge`.
+    let merge = |stages: &[Stage]| merge_error(&f, Vec::from_slice(&f.env, stages));
+    assert_eq!(merge(&[]), E::EmptyPlan.into());
+    assert_eq!(merge(&[sg(a, &[])]), E::EmptyBranch.into());
+    assert_eq!(merge(&[sg(a, &[fl(a, b, 0)])]), E::ZeroWeight.into());
+    assert_eq!(merge(&[sg(a, &[fl(a, b, 1), fl(a, b, 9_999)])]), E::ShareRoundsToZero.into());
+    assert_eq!(merge(&[sg(a, &[fl(a, a, 1)])]), E::SameTokenHop.into());
+    assert_eq!(merge(&[sg(c, &[fl(c, b, 1)])]), E::StageTokenNotHeld.into());
+    assert_eq!(merge(&[sg(a, &[fl(a, b, 1), fl(a, c, 1)])]), E::UnspentToken.into());
+    let mut bad = fl(a, b, 1);
+    bad.venue = 3;
+    assert_eq!(merge(&[sg(a, &[bad])]), E::UnknownVenue.into());
+
+    // Venues that misbehave.
+    let venue = MockVenueClient::new(&f.env, &f.venue);
+    let both = |expected: E| {
+        assert_eq!(swap(&[st(1, &[h(a, b)])]), expected.into());
+        assert_eq!(merge(&[sg(a, &[fl(a, b, 1)])]), expected.into());
+    };
+    venue.set_mode(&1);
+    both(E::InputNotConsumed);
+    venue.set_mode(&3);
+    both(E::EmptyVenueResponse);
+    venue.init(&f.pool, &0, &1, &0);
+    both(E::NoOutput);
+
+    // Tokens that misbehave.
+    let (f, fee) = fee_token_setup();
+    let plan = vec![
+        &f.env,
+        strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &fee.address, &f.token_b)]),
+    ];
+    let r = f.client.try_swap(
+        &f.user, &fee.address, &f.token_b, &5_000, &1, &live, &plan,
+    );
+    assert_eq!(r.err().unwrap().unwrap(), E::InputNotReceived.into());
+
+    let shrinking = f.env.register(ShrinkingToken, ());
+    let stages = vec![
+        &f.env,
+        Stage {
+            token: f.token_a.clone(),
+            fills: vec![&f.env, fill(&f.env, &f.venue, &f.pool, &f.token_a, &shrinking, 1)],
+        },
+    ];
+    let r = f.client.try_swap_merge(
+        &f.user, &f.token_a, &shrinking, &1_000, &1, &live, &stages,
+    );
+    assert_eq!(r.err().unwrap().unwrap(), E::AccountingMismatch.into());
+}
+
+// -------------------------------- events ---------------------------------
+
+/// One event per successful call, with the values the caller passed and the
+/// amount that was paid out rather than the one the venue reported. The exact
+/// topics and field names are pinned because indexers depend on them.
+#[test]
+fn swap_event_has_the_documented_shape() {
+    let f = setup(2, 1, 5_000);
+    let plan = vec![
+        &f.env,
+        strand(1, vec![&f.env, hop(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b)]),
+    ];
+    let out = f.client.swap(
+        &f.user, &f.token_a, &f.token_b, &1_000, &1_900, &Some(2_000_000u64), &plan,
+    );
+    let events = f.env.events().all().filter_by_contract(&f.client.address);
+    assert_eq!(out, 2_000);
+
+    let env = &f.env;
+    let data: Map<Symbol, Val> = map![
+        env,
+        (Symbol::new(env, "amount_in"), 1_000i128.into_val(env)),
+        (Symbol::new(env, "amount_out_min"), 1_900i128.into_val(env)),
+        (Symbol::new(env, "amount_out"), 2_000i128.into_val(env)),
+        (Symbol::new(env, "entry_point"), symbol_short!("swap").into_val(env)),
+    ];
+    let topics: Vec<Val> = vec![
+        env,
+        symbol_short!("swap").into_val(env),
+        f.user.into_val(env),
+        f.token_a.into_val(env),
+        f.token_b.into_val(env),
+    ];
+    assert_eq!(events, vec![env, (f.client.address.clone(), topics, data.into_val(env))]);
+}
+
+#[test]
+fn merge_event_names_its_entry_point() {
+    let f = setup(1, 1, 0);
+    let stages = vec![
+        &f.env,
+        Stage {
+            token: f.token_a.clone(),
+            fills: vec![&f.env, fill(&f.env, &f.venue, &f.pool, &f.token_a, &f.token_b, 1)],
+        },
+    ];
+    f.client.swap_merge(
+        &f.user, &f.token_a, &f.token_b, &1_000, &900, &Some(2_000_000u64), &stages,
+    );
+    let events = f.env.events().all().filter_by_contract(&f.client.address);
+    let expected = event::Swap {
+        user: f.user.clone(),
+        token_in: f.token_a.clone(),
+        token_out: f.token_b.clone(),
+        amount_in: 1_000,
+        amount_out_min: 900,
+        amount_out: 1_000,
+        entry_point: Symbol::new(&f.env, "swap_merge"),
+    };
+    assert_eq!(events, [expected.to_xdr(&f.env, &f.client.address)]);
 }
 
 // ------------------------- fee-on-transfer input -------------------------
@@ -805,7 +1007,7 @@ fn fee_token_setup() -> (Fixture, FeeTokenClient<'static>) {
 }
 
 #[test]
-#[should_panic(expected = "input not received in full")]
+#[should_panic(expected = "Error(Contract, #7030)")] // InputNotReceived
 fn fee_on_transfer_input_reverts() {
     let (f, fee) = fee_token_setup();
     let plan = vec![
@@ -818,7 +1020,7 @@ fn fee_on_transfer_input_reverts() {
 }
 
 #[test]
-#[should_panic(expected = "input not received in full")]
+#[should_panic(expected = "Error(Contract, #7030)")] // InputNotReceived
 fn merge_fee_on_transfer_input_reverts() {
     let (f, fee) = fee_token_setup();
     let stages = vec![
