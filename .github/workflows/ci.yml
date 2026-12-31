@@ -50,6 +50,10 @@ jobs:
         working-directory: contracts
         run: cargo test --workspace --locked
 
+      - name: Run the router against the mainnet binaries
+        working-directory: contracts
+        run: make test-mainnet
+
       # The sources must build to the hash recorded in
       # public/mainnet.contracts.json: the next contract to deploy while there
       # is one, otherwise the deployed contract.

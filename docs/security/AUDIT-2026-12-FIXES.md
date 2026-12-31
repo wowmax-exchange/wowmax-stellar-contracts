@@ -20,7 +20,7 @@ The hash the fixed sources build to is recorded as `executorCandidate` in
 | **C4** Zero-weight branch accepted | Minor | `swap` and `swap_merge` revert if any `parts` is 0, whatever its position. | `zero_weight_{first,last,only}_strand_reverts`, `merge_zero_weight_{first,last,only}_fill_reverts` |
 | **C5** Unused `pool` in `swap_aqua` | Minor | Removed with the function. | — |
 | **C6** Legacy and wrong comments | Minor | Entry point, struct and helper descriptions rewritten; stage labels and "proven on mainnet" removed. | — |
-| **T1** Aquarius and Phoenix untested | Medium | New suite `test_venues.rs` against the real contracts of all three venues in one environment. | see below |
+| **T1** Aquarius and Phoenix untested | Medium | New suite `test_venues.rs` against the real contracts of all three venues in one environment, and a separate crate, `contracts/mainnet-tests`, against the binaries live on mainnet. | see below |
 | **O1** Toolchain pinned only in CI | Minor | `rust-toolchain.toml` pins Rust 1.95.0. The Makefiles build with `--locked` and refuse any Stellar CLI other than 26.0.0 and any Rust other than 1.95.0, which also covers a machine without rustup. `make verify-wasm` runs the same hash check as CI. | — |
 
 R1, tokens with their own transfer rules, is inherent to the design and is now
@@ -37,7 +37,7 @@ These are not audit findings. They were listed as open items in
   Soroswap path became one. In the audited wasm every refusal looked alike to
   the caller, `Error(Context, InvalidAction)`. Codes start at 7000 because a
   venue's or token's own error reaches the caller unchanged, and the venues use
-  codes up to 2908.
+  codes below 3000.
 - **Event.** One `swap` event per successful call, published after the payout.
   It reads nothing back and changes no accounting.
 - **Cost.** On real pools the wasm uses 0.4–1.1% more CPU than with the audit
@@ -68,8 +68,14 @@ one unit above the quote on every venue, Aquarius tokens of another pair, an
 Aquarius pool of three tokens, a Phoenix pool of another pair, an unknown
 venue, and Phoenix's own spread cap.
 
-**What it does not cover.** The venue binaries are the ones already in this
-repository, not those live on mainnet. `soroban-sdk` is unchanged at 25.3.1.
+**What the mainnet suite adds.** The binaries `test_venues.rs` uses are older
+than the live ones, so `contracts/mainnet-tests` repeats the routes with the
+router wasm as built against the binaries fetched from mainnet on 2026-12-31. It
+also covers the Aquarius router upgrade that is due from 2027-01-01, and both
+Phoenix pool versions in use. The live Aquarius contracts need protocol 29, so
+the crate is a workspace of its own with soroban-sdk 29.0.1; the contracts stay
+on 25.3.1. Sources and digests are in its
+[README](../../contracts/mainnet-tests/README.md).
 
 **`budget_heavy_plan` lifts the test host's limits.** The host charges the
 authorizations it records in relaxed-auth mode to a separate budget with the

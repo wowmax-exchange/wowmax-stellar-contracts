@@ -179,6 +179,8 @@ handling, the slippage guard, token continuity, input validation, and venues
 that misbehave. It also drives real Soroswap, Aquarius and Phoenix contracts,
 alone and mixed in one route, through both entry points. It reports the CPU
 budget consumed by a deliberately heavy plan (`cargo test -- --nocapture`).
+[`contracts/mainnet-tests`](./contracts/mainnet-tests) runs the built router
+wasm against the binaries of the three venues that are live on mainnet.
 
 The build is reproducible only with the exact tools it is pinned to: Rust
 1.95.0, which rustup installs by itself from `rust-toolchain.toml`, and

@@ -13,6 +13,13 @@ build: check-toolchain
 
 test: build
 	cargo test --workspace --locked
+	$(MAKE) test-mainnet
+
+# The router wasm just built, against the venue binaries live on mainnet. A
+# separate workspace with a newer soroban-sdk; see mainnet-tests/README.md.
+test-mainnet: build
+	cd mainnet-tests/wasm && sha256sum --check --quiet SHA256SUMS
+	cd mainnet-tests && cargo test --locked
 
 # Compare the router wasm just built with the hash recorded in
 # public/mainnet.contracts.json. Run it before a deployment: CI runs the same

@@ -1,0 +1,21 @@
+# A workspace of its own, so that it can use a newer soroban-sdk than the
+# contracts do. The Aquarius contracts live on mainnet are built for protocol
+# 29 and do not load in the test host of soroban-sdk 25, while the version in
+# ../Cargo.toml decides the bytes of the router and must not move for a test.
+#
+# Nothing here is compiled into the router: the suite loads the router wasm
+# that `make build` produced.
+[workspace]
+resolver = "3"
+
+[package]
+name = "wowmax-mainnet-tests"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+publish = false
+description = "Runs the built router wasm against the venue binaries live on mainnet"
+
+[dev-dependencies]
+soroban-sdk = { version = "=29.0.1", features = ["testutils"] }
