@@ -71,8 +71,9 @@ venue, and Phoenix's own spread cap.
 **What the mainnet suite adds.** The binaries `test_venues.rs` uses are older
 than the live ones, so `contracts/mainnet-tests` repeats the routes with the
 router wasm as built against the binaries fetched from mainnet on 2026-12-31. It
-also covers the Aquarius router upgrade that is due from 2027-01-01, and both
-Phoenix pool versions in use. The live Aquarius contracts need protocol 29, so
+covers all three kinds of Aquarius pool, both Phoenix pool versions in use, and
+the Aquarius release that is due from 2027-01-01, step by step, since swaps land
+between its transactions. The live Aquarius contracts need protocol 29, so
 the crate is a workspace of its own with soroban-sdk 29.0.1; the contracts stay
 on 25.3.1. Sources and digests are in its
 [README](../../contracts/mainnet-tests/README.md).

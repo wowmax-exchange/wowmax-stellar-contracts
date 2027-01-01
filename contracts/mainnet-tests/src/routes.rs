@@ -10,13 +10,18 @@ use soroban_sdk::{vec, Address, BytesN, Env, Event as _, Symbol, Vec};
 
 use crate::venues::executor::{Client, Error, Fill, Hop, Stage, Strand, WASM};
 use crate::venues::{
-    aqua_router, executor, phoenix_pool, phoenix_pool_xlm_usdc, soroswap_router, World,
+    aqua_router, executor, phoenix_pool, phoenix_pool_xlm_usdc, soroswap_router, AquaKind,
+    ReleaseStep, World, AQUA_KINDS,
 };
 
 const SOROSWAP: u32 = 0;
 const AQUARIUS: u32 = 1;
 const PHOENIX: u32 = 2;
-const ALL: [u32; 3] = [SOROSWAP, AQUARIUS, PHOENIX];
+/// Not venue codes: the other two kinds of Aquarius pool, sent as venue 1.
+const AQUARIUS_STABLE: u32 = 101;
+const AQUARIUS_CONCENTRATED: u32 = 102;
+const ALL: [u32; 5] =
+    [SOROSWAP, AQUARIUS, PHOENIX, AQUARIUS_STABLE, AQUARIUS_CONCENTRATED];
 /// 0.1% of a reserve.
 const AMOUNT: i128 = 10_000_0000000;
 
@@ -29,27 +34,49 @@ struct Fixture {
 /// The states of mainnet the suite covers.
 #[derive(Clone, Copy, Debug)]
 enum Mainnet {
-    /// As it is today, with the Phoenix pool binary of XLM/USDC.
-    Today,
+    /// 2026-12-31, with the Phoenix pool binary of XLM/USDC.
+    AquariusBefore,
     /// The same, with the Phoenix pool binary the factory deploys now.
     NewPhoenixPool,
-    /// After the Aquarius router upgrade scheduled for 2027-01-01.
-    AquariusUpgraded,
+    /// After the whole Aquarius release of 2027-01-01.
+    AquariusAfter,
 }
 const STATES: [Mainnet; 3] =
-    [Mainnet::Today, Mainnet::NewPhoenixPool, Mainnet::AquariusUpgraded];
+    [Mainnet::AquariusBefore, Mainnet::NewPhoenixPool, Mainnet::AquariusAfter];
 
 fn setup(state: Mainnet) -> Fixture {
     let w = World::new(match state {
         Mainnet::NewPhoenixPool => phoenix_pool::WASM,
         _ => phoenix_pool_xlm_usdc::WASM,
     });
-    if let Mainnet::AquariusUpgraded = state {
-        w.upgrade_aquarius();
+    if let Mainnet::AquariusAfter = state {
+        w.commit_aquarius_release();
+        for step in release_steps(true) {
+            w.apply_aquarius_step(step);
+        }
     }
     let executor = w.env.register(WASM, ());
     let deadline = Some(w.env.ledger().timestamp() + 300);
     Fixture { w, executor, deadline }
+}
+
+/// The transactions of the release. The settings contract goes first, as its
+/// earlier deadline on mainnet says; the order of the rest is not known, so
+/// the suite takes the router first and the router last.
+fn release_steps(router_first: bool) -> std::vec::Vec<ReleaseStep> {
+    use ReleaseStep::*;
+    let each = |f: fn(AquaKind, usize) -> ReleaseStep| {
+        AQUA_KINDS.into_iter().flat_map(move |k| [f(k, 0), f(k, 1)])
+    };
+    let mut rest = std::vec![Router, Plane, Calculator, Feed];
+    rest.extend(each(Pool));
+    if !router_first {
+        rest.reverse();
+    }
+    let mut steps = std::vec![Config, ActivateRelease];
+    steps.extend(rest);
+    steps.extend(each(Enroll));
+    steps
 }
 
 impl Fixture {
@@ -65,6 +92,12 @@ impl Fixture {
     /// not use carry placeholders, as the planner emits them.
     fn hop(&self, venue: u32, from: usize, to: usize) -> Hop {
         let pair = from.min(to);
+        let aqua_kind = match venue {
+            AQUARIUS => Some(AquaKind::Constant),
+            AQUARIUS_STABLE => Some(AquaKind::Stable),
+            AQUARIUS_CONCENTRATED => Some(AquaKind::Concentrated),
+            _ => None,
+        };
         let (token_in, token_out) = (self.w.tokens[from].clone(), self.w.tokens[to].clone());
         let unused = self.executor.clone();
         let mut hop = Hop {
@@ -78,17 +111,16 @@ impl Fixture {
             soroswap_router: unused,
             soroswap_path: Vec::new(self.env()),
         };
-        match venue {
-            SOROSWAP => {
-                hop.pool = self.w.soroswap_pair(pair);
-                hop.soroswap_router = self.w.soroswap.router.clone();
-                hop.soroswap_path = vec![self.env(), token_in, token_out];
-            }
-            AQUARIUS => {
-                hop.aqua_router = self.w.aqua.router.clone();
-                (hop.aqua_pool_tokens, hop.aqua_pool_index) = self.w.aqua_pool(pair);
-            }
-            _ => hop.pool = self.w.phoenix_pool(pair),
+        if let Some(kind) = aqua_kind {
+            hop.venue = AQUARIUS;
+            hop.aqua_router = self.w.aqua.router.clone();
+            (hop.aqua_pool_tokens, hop.aqua_pool_index) = self.w.aqua_pool(kind, pair);
+        } else if venue == SOROSWAP {
+            hop.pool = self.w.soroswap_pair(pair);
+            hop.soroswap_router = self.w.soroswap.router.clone();
+            hop.soroswap_path = vec![self.env(), token_in, token_out];
+        } else {
+            hop.pool = self.w.phoenix_pool(pair);
         }
         hop
     }
@@ -96,7 +128,7 @@ impl Fixture {
     fn fill(&self, venue: u32, from: usize, to: usize, parts: u32) -> Fill {
         let h = self.hop(venue, from, to);
         Fill {
-            venue,
+            venue: h.venue,
             pool: h.pool,
             token_out: h.token_out,
             parts,
@@ -122,7 +154,7 @@ impl Fixture {
     /// The venue's own quote against its current reserves.
     fn quote(&self, venue: u32, from: usize, to: usize, amount: i128) -> i128 {
         let h = self.hop(venue, from, to);
-        match venue {
+        match h.venue {
             SOROSWAP => soroswap_router::Client::new(self.env(), &h.soroswap_router)
                 .router_get_amounts_out(&amount, &h.soroswap_path)
                 .last()
@@ -152,6 +184,31 @@ impl Fixture {
         self.run("swap_merge", from, to, expected, |user, tin, tout| {
             self.client().swap_merge(user, tin, tout, &AMOUNT, &expected, &self.deadline, &stages)
         })
+    }
+
+    /// token 0 over three venues into token 1, and the pooled total over three
+    /// venues into token 2. `aquarius` is the kind of Aquarius pool to use.
+    fn fan_in(&self, aquarius: u32) {
+        let f = self;
+        let mid = f.quote(SOROSWAP, 0, 1, AMOUNT * 5 / 10)
+            + f.quote(aquarius, 0, 1, AMOUNT * 3 / 10)
+            + f.quote(PHOENIX, 0, 1, AMOUNT * 2 / 10);
+        let (phoenix, soroswap) = (mid / 4, mid * 2 / 4);
+        let q = f.quote(PHOENIX, 1, 2, phoenix)
+            + f.quote(SOROSWAP, 1, 2, soroswap)
+            + f.quote(aquarius, 1, 2, mid - phoenix - soroswap);
+        f.swap_merge(0, 2, q, &[
+            f.stage(0, &[
+                f.fill(SOROSWAP, 0, 1, 5),
+                f.fill(aquarius, 0, 1, 3),
+                f.fill(PHOENIX, 0, 1, 2),
+            ]),
+            f.stage(1, &[
+                f.fill(PHOENIX, 1, 2, 1),
+                f.fill(SOROSWAP, 1, 2, 2),
+                f.fill(aquarius, 1, 2, 1),
+            ]),
+        ]);
     }
 
     /// The user pays exactly AMOUNT and receives exactly `expected`, the
@@ -223,6 +280,29 @@ fn every_pair_of_venues_in_two_hops() {
     }
 }
 
+/// The Aquarius release is many transactions, and swaps land between them. After
+/// each one, every kind of Aquarius pool must still work in both directions,
+/// and so must a route that fans out over all venues and back in.
+#[test]
+fn every_step_of_the_aquarius_release() {
+    for router_first in [true, false] {
+        let mut f = setup(Mainnet::AquariusBefore);
+        f.w.commit_aquarius_release();
+        f.deadline = Some(f.env().ledger().timestamp() + 300);
+        for step in release_steps(router_first) {
+            f.w.apply_aquarius_step(step);
+            std::println!("after {step:?}");
+            for venue in [AQUARIUS, AQUARIUS_STABLE, AQUARIUS_CONCENTRATED] {
+                for (from, to) in [(0, 1), (1, 0)] {
+                    let q = f.quote(venue, from, to, AMOUNT);
+                    f.swap(from, to, q, &[f.strand(1, &[f.hop(venue, from, to)])]);
+                }
+                f.fan_in(venue);
+            }
+        }
+    }
+}
+
 #[test]
 fn split_over_three_venues() {
     for state in STATES {
@@ -241,26 +321,9 @@ fn split_over_three_venues() {
 #[test]
 fn fan_in_over_three_venues() {
     for state in STATES {
-        let f = setup(state);
-        let mid = f.quote(SOROSWAP, 0, 1, AMOUNT * 5 / 10)
-            + f.quote(AQUARIUS, 0, 1, AMOUNT * 3 / 10)
-            + f.quote(PHOENIX, 0, 1, AMOUNT * 2 / 10);
-        let (phoenix, soroswap) = (mid / 4, mid * 2 / 4);
-        let q = f.quote(PHOENIX, 1, 2, phoenix)
-            + f.quote(SOROSWAP, 1, 2, soroswap)
-            + f.quote(AQUARIUS, 1, 2, mid - phoenix - soroswap);
-        f.swap_merge(0, 2, q, &[
-            f.stage(0, &[
-                f.fill(SOROSWAP, 0, 1, 5),
-                f.fill(AQUARIUS, 0, 1, 3),
-                f.fill(PHOENIX, 0, 1, 2),
-            ]),
-            f.stage(1, &[
-                f.fill(PHOENIX, 1, 2, 1),
-                f.fill(SOROSWAP, 1, 2, 2),
-                f.fill(AQUARIUS, 1, 2, 1),
-            ]),
-        ]);
+        for aquarius in [AQUARIUS, AQUARIUS_STABLE, AQUARIUS_CONCENTRATED] {
+            setup(state).fan_in(aquarius);
+        }
     }
 }
 
